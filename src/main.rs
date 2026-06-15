@@ -4,7 +4,6 @@ mod assets;
 mod brick_map;
 mod camera;
 mod chunk_streamer;
-mod clipmap;
 mod gpu;
 mod postprocess;
 mod ray_pipeline;
@@ -183,7 +182,6 @@ impl ApplicationHandler for App {
             self.settings.bloom_intensity,
             self.settings.bloom_exposure,
             self.settings.vsync,
-            spawn_pos,
         );
 
         let aspect = size.width as f32 / size.height.max(1) as f32;
@@ -443,7 +441,6 @@ impl ApplicationHandler for App {
 
                     match renderer.render(
                         gpu,
-                        self.camera.position,
                         &uniforms,
                         &lights,
                         &crate::ui::UiContext {

@@ -1,7 +1,4 @@
 // Compute ray marcher — two-level DDA through the Sparse Brick Map (LOD0 active region).
-//
-// Dispatch: ceil(width/8) × ceil(height/8) × 1 workgroups
-// Each thread: one pixel → one ray → DDA march → write VisibilityPayload + depth + velocity
 
 struct GlobalUniforms {
     view_inverse: mat4x4f,
@@ -26,17 +23,6 @@ struct VisibilityPayload {
     hi: u32,
 }
 
-struct ClipOrigin {
-    x: i32,
-    y: i32,
-    z: i32,
-    cell_size: i32,
-}
-
-struct ClipUniforms {
-    origins: array<ClipOrigin, 6>,
-}
-
 const BRICK_SIZE: u32 = 8u;
 const BRICK_SHIFT: u32 = 3u;
 const BRICK_VOLUME: u32 = 512u;
@@ -54,13 +40,6 @@ const MAX_INNER_STEPS: u32 = 24u;
 @group(0) @binding(5) var<storage, read_write> visibility_buf: array<VisibilityPayload>;
 @group(0) @binding(6) var<storage, read_write> depth_buf: array<f32>;
 @group(0) @binding(7)  var velocity_texture: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(8)  var cascade0: texture_3d<u32>;
-@group(0) @binding(9)  var cascade1: texture_3d<u32>;
-@group(0) @binding(10) var cascade2: texture_3d<u32>;
-@group(0) @binding(11) var cascade3: texture_3d<u32>;
-@group(0) @binding(12) var cascade4: texture_3d<u32>;
-@group(0) @binding(13) var cascade5: texture_3d<u32>;
-@group(0) @binding(14) var<uniform> clip: ClipUniforms;
 
 // ============================================================
 // SBM helpers
@@ -114,129 +93,6 @@ fn pack_visibility(material_id: u32, normal_idx: u32, depth: f32, voxel_pos: vec
 fn get_normal_index(axis: i32, step_sign: f32) -> u32 {
     let base = u32(axis) * 2u;
     return select(base, base + 1u, step_sign < 0.0);
-}
-
-// ============================================================
-// Clipmap helpers
-// ============================================================
-
-fn cascade_load(idx: u32, coords: vec3i) -> vec4u {
-    switch idx {
-        case 0u:    { return textureLoad(cascade0, coords, 0); }
-        case 1u:    { return textureLoad(cascade1, coords, 0); }
-        case 2u:    { return textureLoad(cascade2, coords, 0); }
-        case 3u:    { return textureLoad(cascade3, coords, 0); }
-        case 4u:    { return textureLoad(cascade4, coords, 0); }
-        default:    { return textureLoad(cascade5, coords, 0); }
-    }
-}
-
-// Single-cascade DDA. Returns hit distance, or -1.0 on miss.
-// Writes visibility_buf and depth_buf on hit; velocity is written by the caller.
-fn clipmap_cell_march(
-    ray_origin: vec3f,
-    ray_dir:    vec3f,
-    abs_dir:    vec3f,
-    step:       vec3i,
-    t_start:    f32,
-    cascade_idx: u32,
-    pixel_idx:  u32,
-) -> f32 {
-    let o  = clip.origins[cascade_idx];
-    let cs = f32(o.cell_size);
-    let cell_origin = vec3i(o.x, o.y, o.z);
-    let world_center = vec3f(cell_origin) * cs;
-    let half_ext = cs * 256.0;
-
-    // Ray-AABB intersection in voxel space.
-    let cmin = world_center - vec3f(half_ext);
-    let cmax = world_center + vec3f(half_ext);
-    let inv_dir = 1.0 / ray_dir;
-    let t0 = (cmin - ray_origin) * inv_dir;
-    let t1 = (cmax - ray_origin) * inv_dir;
-    let t_enter = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z));
-    let t_exit  = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
-    if t_enter >= t_exit || t_exit <= t_start { return -1.0; }
-
-    let t_begin = max(t_enter + cs * 0.001, t_start);
-
-    // DDA in cell space. t_max values are absolute t from ray origin.
-    let cell_inv = cs / max(abs_dir, vec3f(1e-10));
-    let start_world  = ray_origin + ray_dir * t_begin;
-    let start_cell_f = start_world / cs;
-    var cell = vec3i(floor(start_cell_f));
-    let frac = start_cell_f - floor(start_cell_f);
-    var t_max = t_begin + vec3f(
-        select(frac.x, 1.0 - frac.x, step.x > 0),
-        select(frac.y, 1.0 - frac.y, step.y > 0),
-        select(frac.z, 1.0 - frac.z, step.z > 0),
-    ) * cell_inv;
-    let t_delta = cell_inv;
-    var t_cur = t_begin;
-
-    var last_axis: i32 = -1;
-    for (var i = 0u; i < 1000u; i++) {
-        let rel = cell - cell_origin;
-        if any(rel < vec3i(-256)) || any(rel >= vec3i(256)) { break; }
-
-        // Toroidal lookup — matches build shader: ((global_cell % 512) + 512) % 512
-        let tor = ((cell % 512) + 512) % 512;
-        let texel = cascade_load(cascade_idx, tor);
-        let mat = texel.r;
-
-        if mat != 0u {
-            var normal_idx: u32;
-            if last_axis < 0 {
-                // No prior DDA step — use stored gradient normal as fallback
-                normal_idx = texel.g & 0x7u;
-            } else {
-                // Entry face: invert step sign (ray entering -Y face has step.y<0 → normal +Y)
-                let s = select(1.0, -1.0, step[last_axis] > 0);
-                normal_idx = get_normal_index(last_axis, s);
-            }
-            // Scale cell to world-voxel coords for consistent hash scale across cascades
-            let vp = vec3u((cell * i32(o.cell_size)) & vec3i(0x3FF));
-            visibility_buf[pixel_idx] = pack_visibility(mat, normal_idx, t_cur, vp);
-            depth_buf[pixel_idx] = t_cur;
-            return t_cur;
-        }
-
-        if t_max.x <= min(t_max.y, t_max.z) {
-            t_cur = t_max.x; cell.x += step.x; t_max.x += t_delta.x; last_axis = 0;
-        } else if t_max.y <= t_max.z {
-            t_cur = t_max.y; cell.y += step.y; t_max.y += t_delta.y; last_axis = 1;
-        } else {
-            t_cur = t_max.z; cell.z += step.z; t_max.z += t_delta.z; last_axis = 2;
-        }
-    }
-    return -1.0;
-}
-
-// Tries cascades 0→3; each cascade starts from the exit t of the previous to avoid
-// re-marching inner regions at coarser resolution.
-fn clipmap_march(
-    ray_origin: vec3f,
-    ray_dir:    vec3f,
-    abs_dir:    vec3f,
-    step:       vec3i,
-    t_start:    f32,
-    pixel_idx:  u32,
-) -> f32 {
-    var t = t_start;
-    for (var i = 0u; i < 6u; i++) {
-        let o    = clip.origins[i];
-        let cs_f = f32(o.cell_size);
-        let wctr = vec3f(f32(o.x), f32(o.y), f32(o.z)) * cs_f;
-        let half = cs_f * 256.0;
-        let inv_d = 1.0 / ray_dir;
-        let t0c = (wctr - vec3f(half) - ray_origin) * inv_d;
-        let t1c = (wctr + vec3f(half) - ray_origin) * inv_d;
-        let t_exit_i = min(min(max(t0c.x, t1c.x), max(t0c.y, t1c.y)), max(t0c.z, t1c.z));
-        let hit = clipmap_cell_march(ray_origin, ray_dir, abs_dir, step, t, i, pixel_idx);
-        if hit >= 0.0 { return hit; }
-        t = max(t, t_exit_i);
-    }
-    return -1.0;
 }
 
 // ============================================================
@@ -409,17 +265,6 @@ fn ray_march(@builtin(global_invocation_id) gid: vec3u) {
     if sbm_hit >= 0.0 {
         depth_buf[pixel_idx] = sbm_hit;
         let hit_pos = ray_origin + ray_dir * sbm_hit;
-        let curr_clip = globals.curr_view_proj * vec4f(hit_pos, 1.0);
-        let prev_clip = globals.prev_view_proj * vec4f(hit_pos, 1.0);
-        let velocity = (curr_clip.xy / curr_clip.w - prev_clip.xy / prev_clip.w) * 0.5;
-        textureStore(velocity_texture, screen_pos, vec4f(velocity, 0.0, 0.0));
-        return;
-    }
-
-    // SBM miss → try clipmap cascades starting from SBM exit (or 0 if AABB not hit)
-    let clip_hit = clipmap_march(ray_origin, ray_dir, abs_dir, step, max(t_exit, 0.0), pixel_idx);
-    if clip_hit >= 0.0 {
-        let hit_pos = ray_origin + ray_dir * clip_hit;
         let curr_clip = globals.curr_view_proj * vec4f(hit_pos, 1.0);
         let prev_clip = globals.prev_view_proj * vec4f(hit_pos, 1.0);
         let velocity = (curr_clip.xy / curr_clip.w - prev_clip.xy / prev_clip.w) * 0.5;

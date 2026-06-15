@@ -1,7 +1,6 @@
 //! Compute ray marcher pipeline and deferred color resolve.
 
 use crate::brick_map::BrickMap;
-use crate::clipmap::VoxelClipmaps;
 use crate::gpu::GpuContext;
 
 pub struct RayPipeline {
@@ -28,7 +27,6 @@ impl RayPipeline {
         width: u32,
         height: u32,
         brick_map: &BrickMap,
-        clipmaps: &VoxelClipmaps,
         uniform_buf: &wgpu::Buffer,
         palette_tex: &wgpu::Texture,
         output_texture_view: &wgpu::TextureView,
@@ -94,50 +92,6 @@ impl RayPipeline {
                         format: wgpu::TextureFormat::Rgba16Float,
                         view_dimension: wgpu::TextureViewDimension::D2,
                     },
-                    count: None,
-                },
-                // cascade0..5 (clipmap 3D textures, Rgba8Uint)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 8,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 9,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 10,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 11,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 12,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 13,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
-                    count: None,
-                },
-                // clip origins uniform
-                wgpu::BindGroupLayoutEntry {
-                    binding: 14,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
             ],
@@ -269,7 +223,6 @@ impl RayPipeline {
             &visibility_buf,
             &depth_buf,
             brick_map,
-            clipmaps,
             uniform_buf,
             &palette_view,
             &palette_sampler,
@@ -320,14 +273,12 @@ impl RayPipeline {
         visibility_buf: &wgpu::Buffer,
         depth_buf: &wgpu::Buffer,
         brick_map: &BrickMap,
-        clipmaps: &VoxelClipmaps,
         uniform_buf: &wgpu::Buffer,
         palette_view: &wgpu::TextureView,
         palette_sampler: &wgpu::Sampler,
         output_texture_view: &wgpu::TextureView,
         velocity_texture_view: &wgpu::TextureView,
     ) -> (wgpu::BindGroup, wgpu::BindGroup) {
-        let cascade_views = clipmaps.cascade_views();
         let march_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Ray March Bind Group"),
             layout: march_bgl,
@@ -339,13 +290,6 @@ impl RayPipeline {
                 wgpu::BindGroupEntry { binding: 5, resource: visibility_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: depth_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(velocity_texture_view) },
-                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&cascade_views[0]) },
-                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&cascade_views[1]) },
-                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&cascade_views[2]) },
-                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&cascade_views[3]) },
-                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&cascade_views[4]) },
-                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&cascade_views[5]) },
-                wgpu::BindGroupEntry { binding: 14, resource: clipmaps.origins_buf().as_entire_binding() },
             ],
         });
 
@@ -371,7 +315,6 @@ impl RayPipeline {
         width: u32,
         height: u32,
         brick_map: &BrickMap,
-        clipmaps: &VoxelClipmaps,
         uniform_buf: &wgpu::Buffer,
         palette_tex: &wgpu::Texture,
         output_texture_view: &wgpu::TextureView,
@@ -400,7 +343,6 @@ impl RayPipeline {
             &self.visibility_buf,
             &self.depth_buf,
             brick_map,
-            clipmaps,
             uniform_buf,
             &palette_view,
             &palette_sampler,

@@ -3,10 +3,7 @@
 use ara_core::glam::Mat4;
 use ara_core::{GlobalUniforms, LightBuffer, bytemuck};
 
-use ara_core::glam::Vec3;
-
 use crate::brick_map::BrickMap;
-use crate::clipmap::VoxelClipmaps;
 use crate::gpu::GpuContext;
 use crate::postprocess::{
     BloomPipeline, FxaaPipeline, SmaaPipeline, SmaaPreset, TaaPipeline, TaaPreset,
@@ -73,7 +70,6 @@ pub struct Renderer {
     blit_sampler: wgpu::Sampler,
     blit_bind_group: wgpu::BindGroup,
 
-    clipmaps: VoxelClipmaps,
     velocity_texture: wgpu::Texture,
     velocity_view: wgpu::TextureView,
     prev_view_proj: [[f32; 4]; 4],
@@ -94,7 +90,6 @@ impl Renderer {
         bloom_intensity: f32,
         bloom_exposure: f32,
         vsync: bool,
-        cam_pos: Vec3,
     ) -> Self {
         let caps = surface.get_capabilities(gpu.adapter());
         let format = caps
@@ -292,21 +287,11 @@ impl Renderer {
 
         let (velocity_texture, velocity_view) = Self::create_velocity_texture(gpu.device(), width, height);
 
-        let mut clipmaps = VoxelClipmaps::new(gpu);
-        {
-            let mut enc = gpu.device().create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Clipmap Init"),
-            });
-            clipmaps.build_full(gpu, &mut enc, cam_pos);
-            gpu.queue().submit(std::iter::once(enc.finish()));
-        }
-
         let ray_pipeline = RayPipeline::new(
             gpu,
             width,
             height,
             brick_map,
-            &clipmaps,
             &uniform_buf,
             &palette_tex,
             post_process.hdr_view(),
@@ -344,7 +329,6 @@ impl Renderer {
             blit_bind_group_layout,
             blit_sampler,
             blit_bind_group,
-            clipmaps,
             velocity_texture,
             velocity_view,
             prev_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
@@ -418,7 +402,6 @@ impl Renderer {
             width,
             height,
             brick_map,
-            &self.clipmaps,
             &self.uniform_buf,
             &self.palette_tex,
             self.post_process.hdr_view(),
@@ -512,7 +495,6 @@ impl Renderer {
     pub fn render(
         &mut self,
         gpu: &GpuContext,
-        cam_pos: Vec3,
         uniforms: &GlobalUniforms,
         lights: &LightBuffer,
         ui_ctx: &UiContext,
@@ -533,8 +515,6 @@ impl Renderer {
                 label: Some("Ara Frame Encoder"),
             });
 
-        // Update clipmap cascades for current camera position, then ray march.
-        self.clipmaps.update(gpu, &mut encoder, cam_pos);
         self.ray_pipeline.dispatch(&mut encoder);
 
         let (bt, bi, be) = (
