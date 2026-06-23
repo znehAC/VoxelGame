@@ -110,8 +110,6 @@ fn build_lod1(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) li
         }
     }
 
-    if !any_occupied { return; }
-
     let wx = u32(((job.brick_x % 128) + 128) % 128) * BRICK_SIZE + base_lx;
     let wy = u32(((job.brick_y % 128) + 128) % 128) * BRICK_SIZE + base_ly;
     let wz = u32(((job.brick_z % 128) + 128) % 128) * BRICK_SIZE + base_lz;
@@ -120,6 +118,22 @@ fn build_lod1(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) li
     let world_cz = wz / 2u;
 
     if world_cx >= 512u || world_cy >= 512u || world_cz >= 512u { return; }
+
+    if !any_occupied {
+        // Clear stale entry from build_extended that SBM data disagrees with
+        let key = pack_cell_key(world_cx, world_cy, world_cz);
+        let h = svo_hash(world_cx, world_cy, world_cz);
+        for (var probe = 0u; probe < MAX_PROBES; probe++) {
+            let slot = ((h + probe) & (SVO_TABLE_SIZE - 1u)) * 2u;
+            if svo_table[slot] == key {
+                svo_table[slot] = 0u;
+                svo_table[slot + 1u] = 0u;
+                return;
+            }
+            if svo_table[slot] == 0u { return; }
+        }
+        return;
+    }
 
     let key = pack_cell_key(world_cx, world_cy, world_cz);
     let h = svo_hash(world_cx, world_cy, world_cz);

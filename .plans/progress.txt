@@ -18,3 +18,18 @@
   4. `ray_march.wgsl`: Increased SVO DDA max steps 400→600 (60m traversal beyond SBM boundary, 85m total range vs 65m before).
 - **Verified**: cargo check, cargo build --release, cargo test all pass (7/7 tests).
 
+## 2026-06-23 — Fix SVO LOD Boundary Discontinuities & Seams
+
+- **Root causes identified**:
+  1. SVO-SBM overlap was only 1 cell (10cm) — insufficient for seamless transition. Rays exiting the SBM AABB near terrain could produce visible seams where SVO takes over.
+  2. `build_lod1` never cleared SVO hash-table entries when SBM data showed a LOD1 cell was empty. Stale `build_extended` entries persisted at the boundary, creating "floating noise" — SVO cells reporting terrain where SBM had none.
+  3. When SBM hit near the AABB edge, no SVO cross-check was performed, so thin boundary layers could create visible step artifacts.
+- **Fixes applied**:
+  1. `ray_march.wgsl`: Introduced `SVO_OVERLAP_CELLS=4` (40cm overlap, 4 LOD1 cells). SBM→SVO transition zone:
+     - SBM miss: SVO DDA starts at `t_exit - SVO_OVERLAP` (40cm inside boundary) instead of 10cm, giving more context for boundary cells.
+     - SBM hit within transition zone: cross-checks SVO and takes the closer surface, preventing gaps where SBM had a thin layer before deeper terrain.
+     - Rays outside SBM AABB entirely: tried SVO from origin.
+  2. `svo_downsample.wgsl` (`build_lod1`): When `any_occupied` is false, computes world coordinates and clears the SVO hash-table slot if a matching key exists. This removes stale `build_extended` entries that disagree with SBM data — eliminating floating noise.
+  3. Deduplicated velocity/depth writes into a single `final_hit` block at the end of the entry point.
+- **Verified**: cargo check, cargo build --release, cargo test all pass (7/7 tests).
+

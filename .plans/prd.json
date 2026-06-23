@@ -62,7 +62,7 @@
       "files": [
         "assets/shaders/ray_march.wgsl"
       ],
-      "passes": false
+      "passes": true
     }
   ]
 }

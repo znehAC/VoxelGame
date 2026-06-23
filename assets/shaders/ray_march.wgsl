@@ -45,6 +45,8 @@ const MAX_INNER_STEPS: u32 = 24u;
 const SVO_TABLE_SIZE: u32 = 524288u;
 const SVO_MAX_PROBES: u32 = 8u;
 const SVO_CELL_SCALE: f32 = 2.0; // LOD1 = 2× LOD0 voxel size (10cm vs 5cm)
+const SVO_OVERLAP_CELLS: u32 = 4u; // transition-zone cells overlapping SBM boundary
+const SVO_OVERLAP: f32 = SVO_CELL_SCALE * f32(SVO_OVERLAP_CELLS); // 40cm overlap
 
 // ============================================================
 // SBM helpers
@@ -331,30 +333,45 @@ fn ray_march(@builtin(global_invocation_id) gid: vec3u) {
     let t_exit  = min(min(t_exit_v.x, t_exit_v.y), t_exit_v.z);
 
     // SBM march (skip if AABB missed entirely)
-    var sbm_hit = -1.0;
+    var final_hit = -1.0;
     if t_enter < t_exit && t_exit >= 0.0 {
         let t_start = max(t_enter + 0.001, 0.0);
         let start_pos = ray_origin + ray_dir * t_start;
-        sbm_hit = march(ray_origin, ray_dir, abs_dir, step, t_start, start_pos, pixel_idx, grid_corner);
+        let sbm_hit = march(ray_origin, ray_dir, abs_dir, step, t_start, start_pos, pixel_idx, grid_corner);
+
+        if sbm_hit >= 0.0 {
+            // Cross-check SVO when hit is within the transition zone near SBM boundary
+            let hit_dist_to_exit = t_exit - sbm_hit;
+            if hit_dist_to_exit < SVO_OVERLAP {
+                let svo_hit = svo_march(ray_origin, ray_dir, abs_dir, step, max(t_enter, sbm_hit - 1.0), pixel_idx);
+                if svo_hit >= 0.0 && svo_hit < sbm_hit {
+                    // SVO found a closer surface: SBM had a gap before a deeper boundary layer
+                    final_hit = svo_hit;
+                } else {
+                    final_hit = sbm_hit;
+                }
+            } else {
+                final_hit = sbm_hit;
+            }
+        } else {
+            // SBM miss: start SVO inside the transition zone to catch boundary cells
+            let svo_start = max(t_exit - SVO_OVERLAP, t_enter);
+            let svo_hit = svo_march(ray_origin, ray_dir, abs_dir, step, svo_start, pixel_idx);
+            if svo_hit >= 0.0 {
+                final_hit = svo_hit;
+            }
+        }
+    } else if t_exit >= 0.0 {
+        // Ray outside SBM AABB entirely; try SVO from origin
+        let svo_hit = svo_march(ray_origin, ray_dir, abs_dir, step, 0.0, pixel_idx);
+        if svo_hit >= 0.0 {
+            final_hit = svo_hit;
+        }
     }
 
-    if sbm_hit >= 0.0 {
-        depth_buf[pixel_idx] = sbm_hit;
-        let hit_pos = ray_origin + ray_dir * sbm_hit;
-        let curr_clip = globals.curr_view_proj * vec4f(hit_pos, 1.0);
-        let prev_clip = globals.prev_view_proj * vec4f(hit_pos, 1.0);
-        let velocity = (curr_clip.xy / curr_clip.w - prev_clip.xy / prev_clip.w) * 0.5;
-        textureStore(velocity_texture, screen_pos, vec4f(velocity, 0.0, 0.0));
-        return;
-    }
-
-    // SBM miss → try SVO LOD1 (10cm cells, beyond 25.6m)
-    // Start just inside the SBM boundary so boundary SVO cells are reachable
-    let svo_start = max(t_exit - SVO_CELL_SCALE, 0.0);
-    let svo_hit = svo_march(ray_origin, ray_dir, abs_dir, step, svo_start, pixel_idx);
-    if svo_hit >= 0.0 {
-        depth_buf[pixel_idx] = svo_hit;
-        let hit_pos = ray_origin + ray_dir * svo_hit;
+    if final_hit >= 0.0 {
+        depth_buf[pixel_idx] = final_hit;
+        let hit_pos = ray_origin + ray_dir * final_hit;
         let curr_clip = globals.curr_view_proj * vec4f(hit_pos, 1.0);
         let prev_clip = globals.prev_view_proj * vec4f(hit_pos, 1.0);
         let velocity = (curr_clip.xy / curr_clip.w - prev_clip.xy / prev_clip.w) * 0.5;
