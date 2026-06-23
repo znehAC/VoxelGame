@@ -59,6 +59,9 @@ fn pack_cell_key(cx: u32, cy: u32, cz: u32) -> u32 {
 
 // --- terrain function (identical to terrain_gen.wgsl) --------
 
+const SURFACE_MARGIN_ABOVE: i32 = 2;  // LOD1 cells above surface to check
+const SURFACE_MARGIN_BELOW: i32 = 4;  // LOD1 cells below surface to check
+
 fn height_at(wx: i32, wz: i32) -> i32 {
     let x = f32(wx);
     let z = f32(wz);
@@ -141,11 +144,12 @@ fn build_extended(@builtin(global_invocation_id) gid: vec3u) {
     if cell_idx >= ext.cell_count { return; }
 
     // Linear → 3D: Z-major order over the XY-slab × Y-range.
-    // Region: ext.origin ± ext.half_ext in X/Z, ext.surf_y_lo .. ext.surf_y_hi in Y.
-    let dim_xz = u32(ext.half_ext * 2);  // cells per axis in X/Z
+    // Y iterates TOP-DOWN (surf_y_hi → surf_y_lo) so surface cells are inserted first.
+    let dim_xz = u32(ext.half_ext * 2);
     let dim_y  = u32(ext.surf_y_hi - ext.surf_y_lo);
 
-    let sy = cell_idx / (dim_xz * dim_xz);
+    let sy_raw = cell_idx / (dim_xz * dim_xz);
+    let sy = dim_y - 1u - sy_raw;  // reverse: top-down
     let rem = cell_idx % (dim_xz * dim_xz);
     let sz = rem / dim_xz;
     let sx = rem % dim_xz;
@@ -154,10 +158,17 @@ fn build_extended(@builtin(global_invocation_id) gid: vec3u) {
     let cy = ext.surf_y_lo + i32(sy);
     let cz = ext.origin_cz - ext.half_ext + i32(sz);
 
-    // Conservative 2×2×2 LOD0 voxel check
+    // Early-out: skip cells far from the terrain surface.
+    // height_at returns LOD0 voxel height; divide by 2 for LOD1 cell space.
     let wx0 = cx * 2;
-    let wy0 = cy * 2;
     let wz0 = cz * 2;
+    let lod0_surf = height_at(wx0, wz0);
+    let lod1_surf = lod0_surf / 2;
+    let depth = lod1_surf - cy;  // positive = below surface
+    if depth < -SURFACE_MARGIN_ABOVE || depth > SURFACE_MARGIN_BELOW { return; }
+
+    // Conservative 2×2×2 LOD0 voxel check
+    let wy0 = cy * 2;
 
     var any_occupied = false;
     var best_mat: u32 = 0u;

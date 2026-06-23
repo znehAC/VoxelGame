@@ -7,3 +7,14 @@
 - **fix-sbm-dda-select**: The select() was correct, but found and fixed a real bug: the SBM outer DDA `t_max` was missing `t_start +`, causing `t_current` to lose the start offset after stepping through bricks. Added `t_start +` to match the SVO pattern.
 - **verify-build**: cargo check, cargo build --release, cargo test all pass.
 
+## 2026-06-23 — Fix SVO LOD Generation Dead-Zones (hash table overfill)
+
+- **Root cause**: `build_extended` dispatched 20.5M cells (half_ext=320, Y 20..70) into a 524K-slot hash table — 17× oversubscription. Underground cells inserted BEFORE surface cells (bottom-up Y iteration), causing surface cells to be evicted after hash table saturation → visible dead-zones in distant terrain.
+- **Audit findings**: Hash table is a flat 2^19=524K slot open-addressing table (Wang hash, 8 linear probes). Entries silently dropped on probe exhaustion. No eviction policy. Per-frame brick downsampling (build_lod1) inserts up to 1024 bricks × 64 cells = 65K cells/frame but only for new bricks. Coordinate wrapping (mod 512) consistent across all three paths (build_lod1, build_extended, svo_lookup).
+- **Fixes applied**:
+  1. `svo_downsample.wgsl`: `build_extended` now iterates Y TOP-DOWN (dim_y-1-sy_raw), so surface cells enter hash table before underground cells.
+  2. Added `SURFACE_MARGIN_ABOVE=2`, `SURFACE_MARGIN_BELOW=4` constants and per-cell `height_at()` surface proximity check — cells more than 2 above or 4 below surface skip the 2×2×2 voxel check and hash insertion.
+  3. `main.rs`: Reduced half_ext 320→256 (512 cells = exact mod-512 ring, no redundant duplicate coordinates). Y range 20..70→0..96 (covers min terrain 7 to max 92 LOD1 cells).
+  4. `ray_march.wgsl`: Increased SVO DDA max steps 400→600 (60m traversal beyond SBM boundary, 85m total range vs 65m before).
+- **Verified**: cargo check, cargo build --release, cargo test all pass (7/7 tests).
+

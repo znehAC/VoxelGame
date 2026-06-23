@@ -176,11 +176,13 @@ impl ApplicationHandler for App {
         self.registry = Some(registry);
         self.svo = Some(svo);
 
-        // Extended SVO fill: evaluate terrain function over a larger LOD1 region
+        // Extended SVO fill: evaluate terrain function over the full toroidal LOD1
+        // extents (half_ext=256 → 512 cells = full mod-512 ring). Y range covers
+        // all possible terrain heights; the shader skips cells far from the surface.
         {
             let lod0_origin = sbm.lod0_origin(); // brick coords
             let lod1_origin = [lod0_origin[0] * 4, lod0_origin[1] * 4, lod0_origin[2] * 4];
-            let region = self.svo.as_ref().unwrap().compute_extended_region(lod1_origin, 320, 20, 70);
+            let region = self.svo.as_ref().unwrap().compute_extended_region(lod1_origin, 256, 0, 96);
             let mut enc = gpu.device().create_command_encoder(
                 &wgpu::CommandEncoderDescriptor { label: Some("SVO Extended Fill") },
             );

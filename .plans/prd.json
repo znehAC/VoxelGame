@@ -1,6 +1,6 @@
 {
   "project": "voxel-engine",
-  "phase": "Fix SVO LOD1 rendering (Was: SVO Outer Region — IN PROGRESS)",
+  "phase": "Fix SVO LOD1 rendering and Distant Culling — IN PROGRESS",
   "features": [
     {
       "id": "fix-svo-crash",
@@ -34,12 +34,35 @@
       "passes": true
     },
     {
+      "id": "fix-svo-lod-horizon",
+      "title": "Extend SVO LOD Generation Distance & Fix Generation Dead-Zones",
+      "description": "Root cause: build_extended dispatched 20.5M cells but hash table only holds 524K slots (17x oversub). Entries silently dropped after 8 failed probes. Underground cells inserted BEFORE surface cells, causing surface cells to be evicted — creating dead-zones. Fix: (1) Reverse Y iteration to top-down so surface cells get hash table priority. (2) Add height_at-based early-out per cell to skip non-surface-proximate cells (SURFACE_MARGIN_ABOVE=2, BELOW=4). (3) Reduce half_ext from 320 to 256 (512 cells = exact mod-512 ring). (4) Increase SVO DDA max steps 400→600 for deeper traversal. (5) Use Y range 0..96 covering all terrain heights.",
+      "priority": "critical",
+      "files": [
+        "src/svo.rs",
+        "assets/shaders/svo_downsample.wgsl",
+        "assets/shaders/ray_march.wgsl",
+        "src/main.rs"
+      ],
+      "passes": true
+    },
+    {
       "id": "verify-build",
       "title": "cargo check + cargo build --release verification",
       "description": "Run cargo check and cargo build --release to confirm all fixes compile cleanly and the application runs without errors.",
       "priority": "high",
       "files": [],
       "passes": true
+    },
+    {
+      "id": "fix-svo-lod-continuity",
+      "title": "Fix SVO LOD Boundary Discontinuities & Seams",
+      "description": "Resolve the geometric mismatch and 'seam artifacts' visible at the boundary transitions between high-resolution and low-resolution octree regions. Implement restricted neighbor-level constraints (2:1 maximum scale difference) or explicit stitching interpolation logic to prevent voxel gaps and floating noise.",
+      "priority": "high",
+      "files": [
+        "assets/shaders/ray_march.wgsl"
+      ],
+      "passes": false
     }
   ]
 }

@@ -152,7 +152,7 @@ fn svo_march(
     let t_delta = cell_inv;
     var t_cur = t_start;
 
-    for (var i = 0u; i < 400u; i++) {
+    for (var i = 0u; i < 600u; i++) {
         let mat = svo_lookup(cell.x, cell.y, cell.z);
         if mat != 0u {
             let world_voxel = vec3u(u32(cell.x) * 2u, u32(cell.y) * 2u, u32(cell.z) * 2u);
