@@ -10,6 +10,7 @@ use ara_core::glam::{IVec3, Vec3};
 
 use crate::brick_map::BrickMap;
 use crate::gpu::GpuContext;
+use crate::svo::{DownsampleJob, SvoManager};
 use crate::terrain_pipeline::{TerrainGenJob, TerrainPipeline};
 
 /// Streaming radius in bricks (half the 128³ top grid per axis).
@@ -68,6 +69,7 @@ impl ChunkStreamer {
         spawn_pos: Vec3,
         sbm: &mut BrickMap,
         terrain: &TerrainPipeline,
+        svo: Option<&SvoManager>,
         gpu: &GpuContext,
     ) {
         let origin = lod_brick_from_world(spawn_pos);
@@ -88,6 +90,18 @@ impl ChunkStreamer {
                     &wgpu::CommandEncoderDescriptor { label: Some("Initial Load Batch") },
                 );
                 terrain.generate(gpu, &mut encoder, &gpu_jobs, sbm);
+                if let Some(s) = svo {
+                    let svo_jobs: Vec<DownsampleJob> = gpu_jobs
+                        .iter()
+                        .map(|j| DownsampleJob {
+                            brick_idx: j.brick_idx,
+                            brick_x: j.brick_x,
+                            brick_y: j.brick_y,
+                            brick_z: j.brick_z,
+                        })
+                        .collect();
+                    s.dispatch_build(gpu, &mut encoder, &svo_jobs, sbm);
+                }
                 gpu.queue().submit(std::iter::once(encoder.finish()));
             }
         }
@@ -104,6 +118,7 @@ impl ChunkStreamer {
         cam_pos: Vec3,
         sbm: &mut BrickMap,
         terrain: &TerrainPipeline,
+        svo: Option<&SvoManager>,
         encoder: &mut wgpu::CommandEncoder,
         gpu: &GpuContext,
     ) {
@@ -148,6 +163,18 @@ impl ChunkStreamer {
         if !batch.is_empty() {
             let gpu_jobs = self.allocate_jobs(&batch, sbm, gpu);
             terrain.generate(gpu, encoder, &gpu_jobs, sbm);
+            if let Some(s) = svo {
+                let svo_jobs: Vec<DownsampleJob> = gpu_jobs
+                    .iter()
+                    .map(|j| DownsampleJob {
+                        brick_idx: j.brick_idx,
+                        brick_x: j.brick_x,
+                        brick_y: j.brick_y,
+                        brick_z: j.brick_z,
+                    })
+                    .collect();
+                s.dispatch_build(gpu, encoder, &svo_jobs, sbm);
+            }
         }
 
         if sbm.utilization() > 0.85 {

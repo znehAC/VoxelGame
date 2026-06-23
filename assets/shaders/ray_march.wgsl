@@ -37,9 +37,14 @@ const MAX_INNER_STEPS: u32 = 24u;
 @group(0) @binding(1) var<storage, read> top_grid: array<u32>;
 @group(0) @binding(2) var<storage, read> brick_pool: array<u32>;
 @group(0) @binding(3) var<storage, read> brick_occupancy: array<u32>;
+@group(0) @binding(4) var<storage, read> svo_table: array<u32>;
 @group(0) @binding(5) var<storage, read_write> visibility_buf: array<VisibilityPayload>;
 @group(0) @binding(6) var<storage, read_write> depth_buf: array<f32>;
 @group(0) @binding(7)  var velocity_texture: texture_storage_2d<rgba16float, write>;
+
+const SVO_TABLE_SIZE: u32 = 524288u;
+const SVO_MAX_PROBES: u32 = 8u;
+const SVO_CELL_SCALE: f32 = 2.0; // LOD1 = 2× LOD0 voxel size (10cm vs 5cm)
 
 // ============================================================
 // SBM helpers
@@ -96,6 +101,77 @@ fn get_normal_index(axis: i32, step_sign: f32) -> u32 {
 }
 
 // ============================================================
+// SVO LOD1 helpers (hash table lookup for 10cm cells)
+// ============================================================
+
+fn svo_hash(cx: u32, cy: u32, cz: u32) -> u32 {
+    return ((cx * 73856093u) ^ (cy * 19349663u) ^ (cz * 83492791u)) & (SVO_TABLE_SIZE - 1u);
+}
+
+fn svo_lookup(cx: i32, cy: i32, cz: i32) -> u32 {
+    // Toroidal wrap to 0..511 (LOD1 extent = WORLD_EXTENT/2)
+    let wx = u32((cx % 512 + 512) % 512);
+    let wy = u32((cy % 512 + 512) % 512);
+    let wz = u32((cz % 512 + 512) % 512);
+    let h = svo_hash(wx, wy, wz);
+    let key = wx | (wy << 10u) | (wz << 20u) | 0x80000000u;
+    for (var probe = 0u; probe < SVO_MAX_PROBES; probe++) {
+        let slot = ((h + probe) & (SVO_TABLE_SIZE - 1u)) * 2u;
+        if svo_table[slot] == key {
+            return svo_table[slot + 1u]; // material_id
+        }
+        if svo_table[slot] == 0u {
+            return 0u; // empty slot, stop probing
+        }
+    }
+    return 0u;
+}
+
+// DDA through LOD1 SVO cells (10cm resolution). Writes hit directly.
+fn svo_march(
+    ray_origin: vec3f,
+    ray_dir: vec3f,
+    abs_dir: vec3f,
+    step: vec3i,
+    t_start: f32,
+    pixel_idx: u32,
+) -> f32 {
+    let cell_scale = SVO_CELL_SCALE;
+    let cell_inv = cell_scale / max(abs_dir, vec3f(1e-10));
+
+    // Start from t_start (SBM exit), not from ray_origin
+    let start_world = ray_origin + ray_dir * t_start;
+    let start_f = start_world / cell_scale;
+    var cell = vec3i(floor(start_f));
+    let frac = start_f - floor(start_f);
+    var t_max = t_start + vec3f(
+        select(frac.x, 1.0 - frac.x, step.x > 0),
+        select(frac.y, 1.0 - frac.y, step.y > 0),
+        select(frac.z, 1.0 - frac.z, step.z > 0),
+    ) * cell_inv;
+    let t_delta = cell_inv;
+    var t_cur = t_start;
+
+    for (var i = 0u; i < 400u; i++) {
+        let mat = svo_lookup(cell.x, cell.y, cell.z);
+        if mat != 0u {
+            let world_voxel = vec3u(u32(cell.x) * 2u, u32(cell.y) * 2u, u32(cell.z) * 2u);
+            visibility_buf[pixel_idx] = pack_visibility(mat, 2u, t_cur, world_voxel);
+            return t_cur;
+        }
+
+        if t_max.x <= min(t_max.y, t_max.z) {
+            t_cur = t_max.x; cell.x += step.x; t_max.x += t_delta.x;
+        } else if t_max.y <= t_max.z {
+            t_cur = t_max.y; cell.y += step.y; t_max.y += t_delta.y;
+        } else {
+            t_cur = t_max.z; cell.z += step.z; t_max.z += t_delta.z;
+        }
+    }
+    return -1.0;
+}
+
+// ============================================================
 // Two-level DDA: outer (brick grid) + inner (voxel within brick)
 // Returns hit distance, or -1.0 on miss.
 // ============================================================
@@ -116,7 +192,7 @@ fn march(
     let brick_pos = start_pos / brick_scale;
     var cell = vec3i(floor(brick_pos));
     let frac = brick_pos - floor(brick_pos);
-    var t_max = vec3f(
+    var t_max = t_start + vec3f(
         select(frac.x, 1.0 - frac.x, step.x > 0),
         select(frac.y, 1.0 - frac.y, step.y > 0),
         select(frac.z, 1.0 - frac.z, step.z > 0),
@@ -265,6 +341,20 @@ fn ray_march(@builtin(global_invocation_id) gid: vec3u) {
     if sbm_hit >= 0.0 {
         depth_buf[pixel_idx] = sbm_hit;
         let hit_pos = ray_origin + ray_dir * sbm_hit;
+        let curr_clip = globals.curr_view_proj * vec4f(hit_pos, 1.0);
+        let prev_clip = globals.prev_view_proj * vec4f(hit_pos, 1.0);
+        let velocity = (curr_clip.xy / curr_clip.w - prev_clip.xy / prev_clip.w) * 0.5;
+        textureStore(velocity_texture, screen_pos, vec4f(velocity, 0.0, 0.0));
+        return;
+    }
+
+    // SBM miss → try SVO LOD1 (10cm cells, beyond 25.6m)
+    // Start just inside the SBM boundary so boundary SVO cells are reachable
+    let svo_start = max(t_exit - SVO_CELL_SCALE, 0.0);
+    let svo_hit = svo_march(ray_origin, ray_dir, abs_dir, step, svo_start, pixel_idx);
+    if svo_hit >= 0.0 {
+        depth_buf[pixel_idx] = svo_hit;
+        let hit_pos = ray_origin + ray_dir * svo_hit;
         let curr_clip = globals.curr_view_proj * vec4f(hit_pos, 1.0);
         let prev_clip = globals.prev_view_proj * vec4f(hit_pos, 1.0);
         let velocity = (curr_clip.xy / curr_clip.w - prev_clip.xy / prev_clip.w) * 0.5;

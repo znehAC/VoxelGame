@@ -1,0 +1,9 @@
+# Progress Log
+
+## 2026-06-23 — Fix WGSL push constant crash + SBM outer DDA t_max fix
+
+- **fix-svo-crash**: Removed `constants.job_count` reference from `build_lod1` entry point in `svo_downsample.wgsl` — WGSL allows only one `var<push_constant>` per module, and `build_extended` already declares one. The early-out check was redundant because Rust dispatches exactly `jobs.len()` workgroups. Removed `SvoBuildConstants` struct from both shader and Rust. Removed push constant range from build pipeline layout and `set_push_constants` call.
+- **fix-svo-dda-select**: Investigated `select(frac, 1-frac, step>0)` in `svo_march()` — the select logic was correct (`step>0` gives `1-frac`). SVO DDA already had `t_start +` in t_max. No fix needed.
+- **fix-sbm-dda-select**: The select() was correct, but found and fixed a real bug: the SBM outer DDA `t_max` was missing `t_start +`, causing `t_current` to lose the start offset after stepping through bricks. Added `t_start +` to match the SVO pattern.
+- **verify-build**: cargo check, cargo build --release, cargo test all pass.
+

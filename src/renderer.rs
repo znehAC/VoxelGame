@@ -86,6 +86,7 @@ impl Renderer {
         height: u32,
         palette_data: &[u8],
         brick_map: &BrickMap,
+        svo_buf: &wgpu::Buffer,
         bloom_threshold: f32,
         bloom_intensity: f32,
         bloom_exposure: f32,
@@ -292,6 +293,7 @@ impl Renderer {
             width,
             height,
             brick_map,
+            svo_buf,
             &uniform_buf,
             &palette_tex,
             post_process.hdr_view(),
@@ -383,6 +385,7 @@ impl Renderer {
         width: u32,
         height: u32,
         brick_map: &crate::brick_map::BrickMap,
+        svo_buf: &wgpu::Buffer,
     ) {
         if width == 0 || height == 0 {
             return;
@@ -402,6 +405,7 @@ impl Renderer {
             width,
             height,
             brick_map,
+            svo_buf,
             &self.uniform_buf,
             &self.palette_tex,
             self.post_process.hdr_view(),

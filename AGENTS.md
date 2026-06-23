@@ -15,13 +15,15 @@ src/
   renderer.rs        Renderer - surface presentation, HDR pipeline (wgpu)
   camera.rs          FpsCamera - first-person camera (pure glam math)
   brick_map.rs       BrickMap - SBM LOD0 GPU manager (128³ toroidal top grid, 5cm voxels, editable, 25.6m radius)
-  chunk_streamer.rs  ChunkStreamer - camera-relative brick streaming + terrain gen dispatch
-  ray_pipeline.rs    RayPipeline - compute passes: SBM ray march → deferred resolve
+  chunk_streamer.rs  ChunkStreamer - camera-relative brick streaming + terrain gen dispatch + SVO downsample
+  svo.rs             SvoManager - sparse octree hash table for LOD1+ far-field (10cm cells, conservative LOD0→LOD1 downsample)
+  ray_pipeline.rs    RayPipeline - compute passes: SBM ray march → SVO LOD1 DDA → deferred resolve
   terrain_pipeline.rs TerrainPipeline - GPU terrain generation (3D noise, flat ground)
   postprocess.rs     BloomPipeline + FXAA + SMAA + TAA post-processing chain
   ui.rs              UiRenderer - 2D overlay pass (text/textured quads)
 assets/shaders/
-  ray_march.wgsl          SBM DDA (LOD0 only); writes VisibilityPayload + depth_buf + velocity_texture
+  ray_march.wgsl          SBM DDA (LOD0) + SVO LOD1 hash-table DDA fallback; writes VisibilityPayload + depth_buf + velocity_texture
+  svo_downsample.wgsl     Conservative LOD0→LOD1 downsampling; hash-table insertion with Wang hash + linear probing
   terrain_gen.wgsl        Terrain generation into LOD0 brick pool (3D noise inlined)
   deferred_resolve.wgsl   G-Buffer unpack, Blinn-Phong shading, reads depth_buf for hit position
   brightness_threshold.wgsl Extract bright pixels for bloom
@@ -42,8 +44,8 @@ assets/shaders/
 ## Frame Pipeline
 
 ```
-0. Terrain Stream         → evict/load LOD0 bricks around camera, dispatch terrain gen GPU pass
-1. Ray March (compute)    → LOD0 SBM DDA (5cm, 0-25.6m); VisibilityPayload (8B/px) + depth_buf (f32/px) + velocity_texture (Rgba16Float)
+0. Terrain Stream         → evict/load LOD0 bricks around camera, dispatch terrain gen + SVO downsample GPU passes
+1. Ray March (compute)    → LOD0 SBM DDA (5cm, 0-25.6m); miss → SVO LOD1 DDA (10cm hash-table lookup); VisibilityPayload + depth_buf + velocity_texture
 2. Deferred Resolve (comp) → HDR Rgba16Float texture (Blinn-Phong shading, reads depth_buf)
 3. Bloom                  → threshold → separable Gaussian blur → composite (Reinhard)
 4. TAA / FXAA / SMAA      → anti-aliasing (TAA wired to velocity_texture)
@@ -57,7 +59,7 @@ assets/shaders/
 |-------|--------|-------------|
 | 1 - G-Buffer Extension | **DONE** | depth_buf (f32), velocity_texture (Rgba16Float), TAA wired |
 | 2 - SBM Active Region  | **DONE** | Single LOD0 SBM (128³ grid, 5cm voxels, ±25.6m), no cascades |
-| 3 - SVO Outer Region   | planned | Sparse Voxel Octree for >25m, conservative downsampling from dense terrain gen |
+| 3 - SVO Outer Region   | **IN PROGRESS** | Sparse Voxel Octree for >25m; LOD1 hash-table (10cm), conservative LOD0→LOD1 downsample; DDA traversal |
 | 4 - Half-res Path Tracing | planned | Stochastic PT (1 bounce + sky) at half-res for both SBM and SVO regions |
 | 5 - A-Trous + Denoiser | planned | Edge-aware wavelet denoiser for path traced output |
 
@@ -70,6 +72,18 @@ assets/shaders/
 - Per-brick cost: 1104 bytes (voxel pool 1024 + header 16 + occupancy 64)
 - Toroidal wrapping: grid follows camera, streaming radius = 64 bricks
 - Memory: ~284 MB allocated (165 MB actual sparse)
+
+## SVO Architecture (svo.rs)
+
+- LOD1 hash table: 524288 slots (2^19), 8 bytes per slot = 4 MB
+- Entry format: [cell_key | 0x80000000, material_id(16b)]
+- cell_key = cx | (cy << 10) | (cz << 20), 10 bits per axis (0..511 at LOD1)
+- Wang hash: ((cx * 73856093) ^ (cy * 19349663) ^ (cz * 83492791)) & (SVO_TABLE_SIZE - 1)
+- Open addressing with linear probing (max 8 probes)
+- Built each frame from newly-generated LOD0 bricks (conservative: any child voxel → parent occupied)
+- Ray march: LOD0 SBM DDA first; on miss, DDA at LOD1 resolution (10cm steps) with hash-table lookup
+- Coverage: LOD1 cells at 10cm resolution, covering wherever SBM bricks have been loaded
+- Future: LOD2+ hierarchy with Morton-ordered node buffer
 
 ## Terrain Generation (3D Noise)
 
@@ -88,9 +102,18 @@ assets/shaders/
 | 1 | lod0_top_grid | Storage R/O |
 | 2 | lod0_brick_pool | Storage R/O |
 | 3 | lod0_occupancy | Storage R/O |
+| 4 | svo_table | Storage R/O (LOD1 hash table, 524288 × 8B) |
 | 5 | visibility_buf | Storage R/W |
 | 6 | depth_buf | Storage R/W |
 | 7 | velocity_texture | StorageTexture Write (Rgba16Float) |
+
+### SVO Downsample (group 0, push constants 16B)
+| Binding | Name | Type |
+|---------|------|------|
+| 0 | jobs | Storage R/O (DownsampleJob[brick_idx, brick_xyz]) |
+| 1 | brick_pool | Storage R/O |
+| 2 | brick_occupancy | Storage R/O |
+| 3 | svo_table | Storage R/W |
 
 ### Deferred Resolve (group 0)
 | Binding | Name | Type |

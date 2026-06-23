@@ -9,6 +9,7 @@ mod postprocess;
 mod ray_pipeline;
 mod renderer;
 mod settings;
+mod svo;
 
 mod terrain_pipeline;
 mod ui;
@@ -34,6 +35,7 @@ use camera::{FpsCamera, HaltonJitter};
 use chunk_streamer::ChunkStreamer;
 use gpu::GpuContext;
 use renderer::{AaMode, Renderer};
+use svo::SvoManager;
 
 use terrain_pipeline::TerrainPipeline;
 
@@ -70,6 +72,7 @@ struct App {
     streamer: Option<ChunkStreamer>,
 
     terrain_pipeline: Option<TerrainPipeline>,
+    svo: Option<SvoManager>,
     selected_material: u16,
     target_block_name: Option<String>,
     jitter: HaltonJitter,
@@ -102,6 +105,7 @@ impl App {
             streamer: None,
 
             terrain_pipeline: None,
+            svo: None,
             selected_material: 1,
             target_block_name: None,
             jitter: HaltonJitter::new(8),
@@ -165,12 +169,27 @@ impl ApplicationHandler for App {
         // Build Sparse Brick Map with GPU-driven terrain generation
         let mut sbm = BrickMap::new(&gpu, MemoryBudget::High);
         let terrain = TerrainPipeline::new(&gpu, &sbm, 256);
+        let svo = SvoManager::new(&gpu);
         let mut streamer = ChunkStreamer::new(128);
         let spawn_pos = glam::Vec3::new(256.0, 220.0, 256.0);
-        streamer.initial_load(spawn_pos, &mut sbm, &terrain, &gpu);
+        streamer.initial_load(spawn_pos, &mut sbm, &terrain, Some(&svo), &gpu);
         self.registry = Some(registry);
+        self.svo = Some(svo);
+
+        // Extended SVO fill: evaluate terrain function over a larger LOD1 region
+        {
+            let lod0_origin = sbm.lod0_origin(); // brick coords
+            let lod1_origin = [lod0_origin[0] * 4, lod0_origin[1] * 4, lod0_origin[2] * 4];
+            let region = self.svo.as_ref().unwrap().compute_extended_region(lod1_origin, 320, 20, 70);
+            let mut enc = gpu.device().create_command_encoder(
+                &wgpu::CommandEncoderDescriptor { label: Some("SVO Extended Fill") },
+            );
+            self.svo.as_ref().unwrap().dispatch_extended_build(&gpu, &mut enc, &region);
+            gpu.queue().submit(std::iter::once(enc.finish()));
+        }
 
         let size = window.inner_size();
+        let svo_buf = self.svo.as_ref().unwrap().hash_table_buf();
         let mut renderer = Renderer::new(
             &gpu,
             surface,
@@ -178,6 +197,7 @@ impl ApplicationHandler for App {
             size.height,
             &palette_data,
             &sbm,
+            svo_buf,
             self.settings.bloom_threshold,
             self.settings.bloom_intensity,
             self.settings.bloom_exposure,
@@ -324,7 +344,8 @@ impl ApplicationHandler for App {
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = &self.gpu {
                     if let Some(renderer) = &mut self.renderer {
-                        renderer.resize(gpu, new_size.width, new_size.height, self.brick_map.as_ref().unwrap());
+                        let svo_buf = self.svo.as_ref().unwrap().hash_table_buf();
+                        renderer.resize(gpu, new_size.width, new_size.height, self.brick_map.as_ref().unwrap(), svo_buf);
                     }
                 }
                 let aspect = new_size.width as f32 / new_size.height.max(1) as f32;
@@ -370,7 +391,7 @@ impl ApplicationHandler for App {
                         let mut enc = gpu.device().create_command_encoder(
                             &wgpu::CommandEncoderDescriptor { label: Some("Terrain Stream") },
                         );
-                        streamer.update(self.camera.position, sbm, terrain, &mut enc, gpu);
+                        streamer.update(self.camera.position, sbm, terrain, self.svo.as_ref(), &mut enc, gpu);
                         gpu.queue().submit(std::iter::once(enc.finish()));
                     }
 
@@ -452,7 +473,8 @@ impl ApplicationHandler for App {
                         Ok(()) => {}
                         Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                             let size = window.inner_size();
-                            renderer.resize(gpu, size.width, size.height, self.brick_map.as_ref().unwrap());
+                            let svo_buf = self.svo.as_ref().unwrap().hash_table_buf();
+                            renderer.resize(gpu, size.width, size.height, self.brick_map.as_ref().unwrap(), svo_buf);
                         }
                         Err(wgpu::SurfaceError::OutOfMemory) => {
                             error!("Out of GPU memory");

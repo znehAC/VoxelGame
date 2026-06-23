@@ -1,0 +1,45 @@
+{
+  "project": "voxel-engine",
+  "phase": "Fix SVO LOD1 rendering (Was: SVO Outer Region — IN PROGRESS)",
+  "features": [
+    {
+      "id": "fix-svo-crash",
+      "title": "Fix SVO shader compilation crash — missing push_constant declaration",
+      "description": "svo_downsample.wgsl:92 references `constants.job_count` but no `var<push_constant> constants;` is declared. This crashes the app on startup with a WGSL compilation error. Root cause: the shader module has two entry points (build_lod1, build_extended) but WGSL only allows one `var<push_constant>` per module. `build_extended` already declares one, so adding another would violate the spec. Fix: remove the push constant dependency from build_lod1 — the early-out `if job_idx >= constants.job_count` is redundant because the Rust side dispatches exactly `jobs.len()` workgroups.",
+      "priority": "critical",
+      "files": [
+        "assets/shaders/svo_downsample.wgsl",
+        "src/svo.rs"
+      ],
+      "passes": true
+    },
+    {
+      "id": "fix-svo-dda-select",
+      "title": "Verify DDA select() in SVO ray march is correct",
+      "description": "Investigated select(frac, 1-frac, step>0) in svo_march() — `step>0` correctly yields `1-frac` (remaining distance to next cell boundary). The SVO DDA already has `t_start +` in t_max initialization. No fix needed — the select logic was correct.",
+      "priority": "critical",
+      "files": [
+        "assets/shaders/ray_march.wgsl"
+      ],
+      "passes": true
+    },
+    {
+      "id": "fix-sbm-dda-select",
+      "title": "Fix SBM outer DDA — t_max missing t_start offset",
+      "description": "ray_march.wgsl:195-199 — the select(frac, 1-frac, step>0) was correct, but the outer DDA t_max was missing `t_start +` (unlike SVO DDA). This caused t_current to lose the start offset after stepping through bricks, corrupting subsequent brick entry positions. Added `t_start +` to match SVO pattern.",
+      "priority": "medium",
+      "files": [
+        "assets/shaders/ray_march.wgsl"
+      ],
+      "passes": true
+    },
+    {
+      "id": "verify-build",
+      "title": "cargo check + cargo build --release verification",
+      "description": "Run cargo check and cargo build --release to confirm all fixes compile cleanly and the application runs without errors.",
+      "priority": "high",
+      "files": [],
+      "passes": true
+    }
+  ]
+}
