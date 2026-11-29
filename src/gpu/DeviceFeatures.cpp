@@ -1,6 +1,8 @@
 // ara-engine: Vulkan feature chain implementation
-// Uses extension structs instead of VkPhysicalDeviceVulkan12Features to avoid
-// pNext conflicts when the Vulkan loader injects promoted extension structs.
+// A single chain: VkPhysicalDeviceVulkan12Features -> VkPhysicalDeviceVulkan13Features.
+// The promoted extension structs (VkPhysicalDeviceTimelineSemaphoreFeatures and
+// friends) are never chained next to the Vulkan12 struct: that mix trips
+// VUID-VkDeviceCreateInfo-pNext-02830.
 
 #include "gpu/DeviceFeatures.h"
 
@@ -10,17 +12,14 @@ DeviceFeatures::DeviceFeatures() {
     vk13.dynamicRendering = VK_TRUE;
     vk13.synchronization2 = VK_TRUE;
 
-    // Extension structs for features promoted in 1.2
-    // Using these individually avoids pNext conflicts when the loader
-    // injects VkPhysicalDeviceTimelineSemaphoreFeatures
+    // Vulkan 1.2 features, all in the promoted struct — timelineSemaphore included
     vk12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     vk12.descriptorIndexing = VK_TRUE;
     vk12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
     vk12.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
     vk12.bufferDeviceAddress = VK_TRUE;
     vk12.scalarBlockLayout = VK_TRUE;
-    // Note: we do NOT set timelineSemaphore via vk12 to avoid conflicts
-    // with VkPhysicalDeviceTimelineSemaphoreFeatures injected by the loader
+    vk12.timelineSemaphore = VK_TRUE;
     vk12.pNext = &vk13;
 }
 
@@ -42,6 +41,7 @@ DeviceFeatures DeviceFeatures::query(VkPhysicalDevice physDev) {
     f.vk13.synchronization2 = supported13.synchronization2;
     f.vk12.descriptorIndexing = supported12.descriptorIndexing;
     f.vk12.bufferDeviceAddress = supported12.bufferDeviceAddress;
+    f.vk12.timelineSemaphore = supported12.timelineSemaphore;
 
     return f;
 }

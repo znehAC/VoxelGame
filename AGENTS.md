@@ -81,9 +81,14 @@ executable `ara`. Link order matters; keep the dependency direction one-way.
 - `SlangCompiler::compileFile` compiles shaders at runtime and is **dead code**
   right now; the build-time `slangc` step is what feeds the app.
 - No tests, no CI, no CLI flags, no headless mode, no frame capture.
-- Validation layers are enabled and the first frames report known VUID errors
-  (tracked separately; they are not a build problem).
-- The swapchain is recreated on resize, the output image is reallocated with it.
+- Validation layers are enabled by default and a normal run is silent (no
+  VUIDs). The one exception is this machine's Monado implicit layer — see
+  Gotchas.
+- The swapchain is recreated on resize (and on `OUT_OF_DATE`/`SUBOPTIMAL`), the
+  output image is reallocated with it; `renderFinished` is one semaphore per
+  swapchain image.
+- `SIGTERM`/`SIGINT` stop the frame loop and exit with 0. `ARA_LOG_FILE=<path>`
+  mirrors the log into a file; every line carries `YYYY-MM-DD HH:MM:SS.mmm`.
 
 ## Git rules
 
@@ -105,3 +110,10 @@ executable `ara`. Link order matters; keep the dependency direction one-way.
   (`libslang-glslang-<version>.so`). `cmake/FetchDependencies.cmake` globs it and
   takes the highest version; set `SLANG_GLSLANG_LIB` to override.
 - Scratch builds, logs and one-off scripts go to `~/dev/tmp`, never in the repo.
+- **VUID-VkDeviceCreateInfo-pNext-02830 on this machine** is not ours. Monado
+  installs an implicit layer (`VK_LAYER_MND_enable_timeline_semaphore`,
+  `/usr/share/vulkan/implicit_layer.d`) that injects
+  `VkPhysicalDeviceTimelineSemaphoreFeatures` next to our
+  `VkPhysicalDeviceVulkan12Features` chain. Run with
+  `NO_ENABLE_TIMELINE_SEMAPHORE=1` (or remove the package) to get a clean
+  validation log; the app itself chains a single struct path.

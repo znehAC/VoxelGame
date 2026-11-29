@@ -39,8 +39,11 @@ class VulkanContext {
 
     // ── Frame cycle ─────────────────────────────────────────────────
     u32 currentFrame() const { return m_frameIndex; }
-    void beginFrame(u32 &imageIndex); // acquire swapchain image
-    void endFrame(u32 imageIndex);    // submit + present
+    // Acquires a swapchain image and starts the frame's command buffer.
+    // VK_ERROR_OUT_OF_DATE_KHR is handled here (recreate + retry): the fence is
+    // only reset once an image was acquired, so no frame is left half-started.
+    void beginFrame(u32 &imageIndex);
+    void endFrame(u32 imageIndex); // submit + present
 
     VkCommandBuffer currentCommandBuffer() const;
 
@@ -61,6 +64,9 @@ class VulkanContext {
     Result<void> createVmaAllocator();
     Result<void> createSurface(const Window &window);
     Result<void> createSwapchain();
+    Result<void> createRenderFinishedSemaphores();
+    void destroyRenderFinishedSemaphores();
+    void waitUntilFramebufferIsUsable();
     Result<void> createSyncObjects();
     Result<void> createCommandPool();
 
@@ -81,6 +87,17 @@ class VulkanContext {
     u32 m_swapchainImageCount = 0;
     std::vector<VkImage> m_swapchainImages;
     std::vector<VkImageView> m_swapchainViews;
+    // One "render finished" semaphore per swapchain image (present waits on the
+    // acquired image's own semaphore, not on the frame-in-flight one).
+    std::vector<VkSemaphore> m_renderFinished;
+    // Present reported the swapchain stale; beginFrame rebuilds it when needed.
+    bool m_swapchainStale = false;
+    // Window size the swapchain was last rebuilt for, so a surface the
+    // compositor reports as permanently suboptimal cannot spin recreations.
+    VkExtent2D m_lastRecreateWindowExtent = {};
+
+    // Window that owns m_surface, needed to recreate the swapchain from beginFrame.
+    const Window *m_window = nullptr;
 
     // ── Frame sync (ring buffer) ────────────────────────────────────
     u32 m_frameIndex = 0;
@@ -89,7 +106,6 @@ class VulkanContext {
         VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;              // CPU waits on this
         VkSemaphore imageAvailable = VK_NULL_HANDLE; // GPU: swapchain → render
-        VkSemaphore renderFinished = VK_NULL_HANDLE; // GPU: render → present
     };
     std::array<FrameData, kMaxFramesInFlight> m_frames{};
 };

@@ -12,6 +12,10 @@ class DescriptorManager {
     void init(VkDevice device);
     void shutdown();
 
+    // Frees every set allocated from the pool (their handles become invalid).
+    // Call it when the device is idle and the sets are about to be re-created.
+    void resetPool();
+
     // Create a descriptor set layout for a single storage image + push constants
     VkDescriptorSetLayout createComputeLayout();
 

@@ -11,7 +11,9 @@
 #include "platform/Window.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 // ── Debug messenger (VK_EXT_debug_utils) ──────────────────────────────
@@ -62,6 +64,8 @@ static void destroyDebugMessenger(VkInstance instance, VkDebugUtilsMessengerEXT 
 VulkanContext::~VulkanContext() { shutdown(); }
 
 Result<void> VulkanContext::init(const Window &window, bool enableValidation) {
+    m_window = &window;
+
     // 1. Instance
     auto r = createInstance(enableValidation);
     if (!r)
@@ -118,10 +122,10 @@ void VulkanContext::shutdown() {
                 vkDestroyFence(m_device, frame.fence, nullptr);
             if (frame.imageAvailable)
                 vkDestroySemaphore(m_device, frame.imageAvailable, nullptr);
-            if (frame.renderFinished)
-                vkDestroySemaphore(m_device, frame.renderFinished, nullptr);
         }
         m_frames = {};
+
+        destroyRenderFinishedSemaphores();
 
         for (auto &view : m_swapchainViews) {
             vkDestroyImageView(m_device, view, nullptr);
@@ -159,23 +163,51 @@ void VulkanContext::shutdown() {
 // ── Frame cycle ───────────────────────────────────────────────────────
 
 void VulkanContext::beginFrame(u32 &imageIndex) {
+    ARA_ASSERT(m_window != nullptr, "beginFrame called without a window");
+
     auto &frame = m_frames[m_frameIndex];
 
-    // Wait for the GPU to finish using this frame's resources
-    vkWaitForFences(m_device, 1, &frame.fence, VK_TRUE, UINT64_MAX);
-    vkResetFences(m_device, 1, &frame.fence);
-
-    // Acquire next swapchain image
-    VkResult result = vkAcquireNextImageKHR(m_device, m_swapchain, UINT64_MAX, frame.imageAvailable,
-                                            VK_NULL_HANDLE, &imageIndex);
-
-    if (result == VK_ERROR_OUT_OF_DATE_KHR) {
-        // Swapchain needs recreation — handled by caller
-        imageIndex = ~0u;
-        return;
+    // Last present said the swapchain is stale: rebuild it, but only for a
+    // window size we haven't already tried (a surface the compositor reports as
+    // permanently suboptimal must not recreate the swapchain every frame).
+    if (m_swapchainStale) {
+        m_swapchainStale = false;
+        u32 width = 0;
+        u32 height = 0;
+        m_window->framebufferSize(width, height);
+        if (width != m_lastRecreateWindowExtent.width ||
+            height != m_lastRecreateWindowExtent.height) {
+            recreateSwapchain(*m_window);
+        }
     }
-    ARA_ASSERT(result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR,
-               "Failed to acquire swapchain image");
+
+    // Acquire, recreating and retrying on OUT_OF_DATE. The fence is deliberately
+    // not touched here: it stays signalled until an image was acquired, so a
+    // failed acquire never leaves a reset fence behind for the next wait.
+    for (u32 attempt = 0;; ++attempt) {
+        vkWaitForFences(m_device, 1, &frame.fence, VK_TRUE, UINT64_MAX);
+
+        VkResult result = vkAcquireNextImageKHR(m_device, m_swapchain, UINT64_MAX,
+                                                frame.imageAvailable, VK_NULL_HANDLE, &imageIndex);
+        if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+            // Minimised windows bounce here every time: keep the loop from
+            // spinning at full speed while the surface has no usable size.
+            if (attempt > 0) {
+                waitUntilFramebufferIsUsable();
+            }
+            recreateSwapchain(*m_window);
+            continue;
+        }
+        ARA_ASSERT(result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR,
+                   "Failed to acquire swapchain image");
+
+        if (result == VK_SUBOPTIMAL_KHR) {
+            m_swapchainStale = true; // still usable this frame, rebuild after present
+        }
+        break;
+    }
+
+    vkResetFences(m_device, 1, &frame.fence);
 
     // Reset + begin command buffer
     vkResetCommandPool(m_device, frame.commandPool, 0);
@@ -186,13 +218,14 @@ void VulkanContext::beginFrame(u32 &imageIndex) {
 }
 
 void VulkanContext::endFrame(u32 imageIndex) {
-    if (imageIndex == ~0u) {
-        // Swapchain was out of date — skip this frame
-        m_frameIndex = (m_frameIndex + 1) % kMaxFramesInFlight;
-        return;
-    }
+    ARA_ASSERT(static_cast<std::size_t>(imageIndex) < m_renderFinished.size(),
+               "Swapchain image index out of range");
 
     auto &frame = m_frames[m_frameIndex];
+
+    // The semaphore the present waits on belongs to the image, not to the frame:
+    // several frames in flight may be presenting through different images.
+    VkSemaphore renderFinished = m_renderFinished[imageIndex];
 
     // End command buffer
     vkEndCommandBuffer(frame.commandBuffer);
@@ -207,7 +240,7 @@ void VulkanContext::endFrame(u32 imageIndex) {
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &frame.commandBuffer;
     submit.signalSemaphoreCount = 1;
-    submit.pSignalSemaphores = &frame.renderFinished;
+    submit.pSignalSemaphores = &renderFinished;
 
     VK_CHECK(vkQueueSubmit(m_graphicsQueue, 1, &submit, frame.fence));
 
@@ -215,19 +248,36 @@ void VulkanContext::endFrame(u32 imageIndex) {
     VkPresentInfoKHR present{};
     present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     present.waitSemaphoreCount = 1;
-    present.pWaitSemaphores = &frame.renderFinished;
+    present.pWaitSemaphores = &renderFinished;
     present.swapchainCount = 1;
     present.pSwapchains = &m_swapchain;
     present.pImageIndices = &imageIndex;
 
     VkResult result = vkQueuePresentKHR(m_graphicsQueue, &present);
     if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
-        // Will be recreated next frame
+        // Rebuilt by beginFrame before the next acquire, when the window asks
+        // for a size the swapchain doesn't have yet.
+        LOG_DEBUG("Present returned %s",
+                  result == VK_ERROR_OUT_OF_DATE_KHR ? "OUT_OF_DATE" : "SUBOPTIMAL");
+        m_swapchainStale = true;
     } else {
         ARA_ASSERT(result == VK_SUCCESS, "Queue present failed");
     }
 
     m_frameIndex = (m_frameIndex + 1) % kMaxFramesInFlight;
+}
+
+void VulkanContext::waitUntilFramebufferIsUsable() {
+    if (m_window == nullptr) {
+        return;
+    }
+    u32 width = 0;
+    u32 height = 0;
+    m_window->framebufferSize(width, height);
+    if (width <= 1 || height <= 1) {
+        // Minimised (or 1x1): give the compositor a beat before trying again.
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
 }
 
 VkCommandBuffer VulkanContext::currentCommandBuffer() const {
@@ -522,20 +572,41 @@ Result<void> VulkanContext::createSwapchain() {
         VK_CHECK(vkCreateImageView(m_device, &viewInfo, nullptr, &m_swapchainViews[i]));
     }
 
+    Result<void> semResult = createRenderFinishedSemaphores();
+    if (!semResult) {
+        return semResult;
+    }
+
+    u32 windowWidth = 0;
+    u32 windowHeight = 0;
+    if (m_window != nullptr) {
+        m_window->framebufferSize(windowWidth, windowHeight);
+    }
+    m_lastRecreateWindowExtent = {windowWidth, windowHeight};
+
     LOG_INFO("Swapchain created: %ux%u, %u images", m_swapchainExtent.width,
              m_swapchainExtent.height, m_swapchainImageCount);
     return {};
 }
 
-void VulkanContext::recreateSwapchain(const Window & /*window*/) {
+void VulkanContext::recreateSwapchain(const Window &window) {
     // Wait for device to finish
     vkDeviceWaitIdle(m_device);
+
+    u32 windowWidth = 0;
+    u32 windowHeight = 0;
+    window.framebufferSize(windowWidth, windowHeight);
+    m_lastRecreateWindowExtent = {windowWidth, windowHeight};
 
     // Destroy old swapchain views
     for (auto &view : m_swapchainViews) {
         vkDestroyImageView(m_device, view, nullptr);
     }
     m_swapchainViews.clear();
+
+    // The semaphores follow the images: with the device idle nothing waits on
+    // the old ones any more, so they can go and be recreated for the new set.
+    destroyRenderFinishedSemaphores();
 
     VkSwapchainKHR oldSwapchain = m_swapchain;
 
@@ -597,7 +668,45 @@ void VulkanContext::recreateSwapchain(const Window & /*window*/) {
         VK_CHECK(vkCreateImageView(m_device, &viewInfo, nullptr, &m_swapchainViews[i]));
     }
 
+    Result<void> semResult = createRenderFinishedSemaphores();
+    if (!semResult) {
+        LOG_ERROR("Failed to recreate present semaphores: %s", errorString(semResult.error()));
+        return;
+    }
+    m_swapchainStale = false;
+
     LOG_INFO("Swapchain recreated: %ux%u", m_swapchainExtent.width, m_swapchainExtent.height);
+}
+
+// ── Per-image present semaphores ──────────────────────────────────────
+
+Result<void> VulkanContext::createRenderFinishedSemaphores() {
+    VkSemaphoreCreateInfo semInfo{};
+    semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+
+    m_renderFinished.assign(m_swapchainImageCount, VK_NULL_HANDLE);
+    for (auto &semaphore : m_renderFinished) {
+        VkResult result = vkCreateSemaphore(m_device, &semInfo, nullptr, &semaphore);
+        if (result != VK_SUCCESS) {
+            LOG_ERROR("vkCreateSemaphore failed: %d", static_cast<int>(result));
+            destroyRenderFinishedSemaphores();
+            return std::unexpected(ErrorCode::VulkanInitFailed);
+        }
+    }
+    return {};
+}
+
+void VulkanContext::destroyRenderFinishedSemaphores() {
+    if (m_device == VK_NULL_HANDLE) {
+        m_renderFinished.clear();
+        return;
+    }
+    for (auto &semaphore : m_renderFinished) {
+        if (semaphore != VK_NULL_HANDLE) {
+            vkDestroySemaphore(m_device, semaphore, nullptr);
+        }
+    }
+    m_renderFinished.clear();
 }
 
 // ── Sync objects ──────────────────────────────────────────────────────
@@ -613,7 +722,6 @@ Result<void> VulkanContext::createSyncObjects() {
     for (auto &frame : m_frames) {
         VK_CHECK(vkCreateFence(m_device, &fenceInfo, nullptr, &frame.fence));
         VK_CHECK(vkCreateSemaphore(m_device, &semInfo, nullptr, &frame.imageAvailable));
-        VK_CHECK(vkCreateSemaphore(m_device, &semInfo, nullptr, &frame.renderFinished));
     }
     return {};
 }

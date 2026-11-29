@@ -14,6 +14,12 @@
 #include <cstring>
 #include <filesystem>
 
+namespace ara {
+
+volatile std::sig_atomic_t g_quitRequested = 0;
+
+} // namespace ara
+
 // ── Construction / Destruction ────────────────────────────────────────
 
 Application::Application() = default;
@@ -39,11 +45,20 @@ Result<void> Application::init() {
     if (!r)
         return r;
 
+    // Baseline for the resize check: the first frame must not look like a resize.
+    m_window->framebufferSize(m_lastFramebufferWidth, m_lastFramebufferHeight);
+
     LOG_INFO("Application initialized successfully");
     return {};
 }
 
 void Application::shutdown() {
+    // main() calls shutdown() explicitly and the destructor calls it again:
+    // the second pass must stay silent (and must not touch released handles).
+    if (m_shutdownDone)
+        return;
+    m_shutdownDone = true;
+
     if (m_vulkan && m_vulkan->device()) {
         vkDeviceWaitIdle(m_vulkan->device());
 
@@ -51,9 +66,13 @@ void Application::shutdown() {
             vkDestroyPipeline(m_vulkan->device(), m_computePipeline, nullptr);
         if (m_computeLayout)
             vkDestroyPipelineLayout(m_vulkan->device(), m_computeLayout, nullptr);
+        if (m_descLayout)
+            vkDestroyDescriptorSetLayout(m_vulkan->device(), m_descLayout, nullptr);
     }
     m_computePipeline = VK_NULL_HANDLE;
     m_computeLayout = VK_NULL_HANDLE;
+    m_descLayout = VK_NULL_HANDLE;
+    m_descriptorSet = VK_NULL_HANDLE;
     m_outputImage.reset();
     m_registry.reset();
     m_slang.reset();
@@ -106,7 +125,7 @@ Result<void> Application::initPipeline() {
     // Descriptor set layout
     m_descriptors = std::make_unique<DescriptorManager>();
     m_descriptors->init(device);
-    VkDescriptorSetLayout descLayout = m_descriptors->createComputeLayout();
+    m_descLayout = m_descriptors->createComputeLayout();
 
     // Push constant range: float4 clearColor
     VkPushConstantRange pushRange{};
@@ -118,7 +137,7 @@ Result<void> Application::initPipeline() {
     VkPipelineLayoutCreateInfo layoutInfo{};
     layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     layoutInfo.setLayoutCount = 1;
-    layoutInfo.pSetLayouts = &descLayout;
+    layoutInfo.pSetLayouts = &m_descLayout;
     layoutInfo.pushConstantRangeCount = 1;
     layoutInfo.pPushConstantRanges = &pushRange;
     VK_CHECK(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &m_computeLayout));
@@ -130,7 +149,7 @@ Result<void> Application::initPipeline() {
     m_computePipeline = *pipeResult;
 
     // Allocate + write descriptor set (points at output image)
-    m_descriptorSet = m_descriptors->allocateSet(descLayout, m_outputImage->imageView());
+    m_descriptorSet = m_descriptors->allocateSet(m_descLayout, m_outputImage->imageView());
 
     LOG_INFO("Compute pipeline initialized");
     return {};
@@ -141,38 +160,43 @@ Result<void> Application::initPipeline() {
 void Application::run() {
     Timer timer;
 
-    while (!m_window->shouldClose()) {
+    while (!m_window->shouldClose() && ara::g_quitRequested == 0) {
         timer.start();
         m_window->pollEvents();
 
-        // Handle window resize (track framebuffer changes across frames)
-        u32 fbWidth, fbHeight;
+        // Window resized on the compositor side: rebuild the swapchain once per
+        // size change, before acquiring, so beginFrame never deals with a stale
+        // surface (the extent itself follows caps.currentExtent in VulkanContext).
+        u32 fbWidth = 0;
+        u32 fbHeight = 0;
         m_window->framebufferSize(fbWidth, fbHeight);
-        static u32 prevFbW = 0, prevFbH = 0;
-        if ((fbWidth != prevFbW || fbHeight != prevFbH) && prevFbW > 0) {
-            LOG_INFO("Framebuffer resize: %ux%u -> %ux%u", prevFbW, prevFbH, fbWidth, fbHeight);
-            vkDeviceWaitIdle(m_vulkan->device());
-            m_outputImage.reset();
+        if (fbWidth != m_lastFramebufferWidth || fbHeight != m_lastFramebufferHeight) {
+            const VkExtent2D swapExtent = m_vulkan->swapchainExtent();
+            LOG_INFO("Framebuffer resize: %ux%u -> %ux%u", swapExtent.width, swapExtent.height,
+                     fbWidth, fbHeight);
             m_vulkan->recreateSwapchain(*m_window);
-            auto imgResult = initOutputImage();
-            if (!imgResult) {
-                LOG_ERROR("Failed to recreate output image: %s", errorString(imgResult.error()));
-                break;
-            }
-            m_descriptorSet = m_descriptors->allocateSet(m_descriptors->createComputeLayout(),
-                                                         m_outputImage->imageView());
+            m_lastFramebufferWidth = fbWidth;
+            m_lastFramebufferHeight = fbHeight;
         }
-        prevFbW = fbWidth;
-        prevFbH = fbHeight;
 
         updateFrame(timer.deltaTime());
 
+        // beginFrame handles OUT_OF_DATE itself (recreate + retry), so a frame
+        // that started here always reaches endFrame.
         u32 imageIndex = 0;
         m_vulkan->beginFrame(imageIndex);
 
-        if (imageIndex == ~0u) {
-            timer.stop();
-            continue; // Swapchain out of date, will be recreated next frame
+        // The swapchain may have been rebuilt while acquiring (OUT_OF_DATE):
+        // resize the storage image to the extent actually being presented.
+        const VkExtent2D outExtent = m_outputImage->extent();
+        const VkExtent2D newExtent = m_vulkan->swapchainExtent();
+        if (outExtent.width != newExtent.width || outExtent.height != newExtent.height) {
+            auto rebuildResult = rebuildOutputImage();
+            if (!rebuildResult) {
+                LOG_ERROR("Failed to recreate output image: %s",
+                          errorString(rebuildResult.error()));
+                break;
+            }
         }
 
         recordFrame(m_vulkan->currentCommandBuffer(), imageIndex);
@@ -184,6 +208,21 @@ void Application::run() {
 
     LOG_INFO("Ran %u frames in %.2fs (avg %.2f ms/frame)", m_frameCount, m_time,
              m_time * 1000.0 / static_cast<f64>(std::max(m_frameCount, 1u)));
+}
+
+Result<void> Application::rebuildOutputImage() {
+    // Called between acquire and record: the device must be idle so the old
+    // image and its descriptor set can be released safely.
+    vkDeviceWaitIdle(m_vulkan->device());
+
+    m_outputImage.reset();
+    auto result = initOutputImage();
+    if (!result)
+        return result;
+
+    m_descriptors->resetPool();
+    m_descriptorSet = m_descriptors->allocateSet(m_descLayout, m_outputImage->imageView());
+    return {};
 }
 
 void Application::updateFrame(f64 dt) { m_time += dt; }

@@ -31,6 +31,13 @@ void DescriptorManager::shutdown() {
     }
 }
 
+void DescriptorManager::resetPool() {
+    if (m_pool == VK_NULL_HANDLE || m_device == VK_NULL_HANDLE) {
+        return;
+    }
+    VK_CHECK(vkResetDescriptorPool(m_device, m_pool, 0));
+}
+
 VkDescriptorSetLayout DescriptorManager::createComputeLayout() {
     // Binding 0: storage image (the output texture the compute shader writes to)
     VkDescriptorSetLayoutBinding bindings[1]{};
