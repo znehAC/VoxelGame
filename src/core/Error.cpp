@@ -1,0 +1,19 @@
+// ara-engine: error code string descriptions
+
+#include "core/Error.h"
+
+const char* errorString(ErrorCode code) {
+    switch (code) {
+        case ErrorCode::Success:                return "Success";
+        case ErrorCode::VulkanInitFailed:       return "Vulkan initialization failed";
+        case ErrorCode::DeviceLost:             return "Vulkan device lost";
+        case ErrorCode::SurfaceCreationFailed:  return "Window surface creation failed";
+        case ErrorCode::SwapchainCreationFailed: return "Swapchain creation failed";
+        case ErrorCode::OutOfGPUMemory:         return "Out of GPU memory";
+        case ErrorCode::SlangCompileFailed:     return "Slang shader compilation failed";
+        case ErrorCode::ShaderNotFound:         return "Shader file not found";
+        case ErrorCode::InvalidArgument:        return "Invalid argument";
+        case ErrorCode::WindowCreationFailed:   return "Window creation failed";
+    }
+    return "Unknown error";
+}
