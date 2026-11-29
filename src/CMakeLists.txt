@@ -12,6 +12,9 @@ target_include_directories(ara-core PUBLIC
 target_link_libraries(ara-core PUBLIC
     glm::glm
 )
+target_link_libraries(ara-core PRIVATE
+    ara-flags
+)
 
 # ── Platform library (window, input, timer) ────────────────────────────
 add_library(ara-platform STATIC
@@ -26,6 +29,9 @@ target_include_directories(ara-platform PUBLIC
 target_link_libraries(ara-platform PUBLIC
     ara-core
     glfw
+)
+target_link_libraries(ara-platform PRIVATE
+    ara-flags
 )
 
 # ── GPU library (Vulkan context, swapchain, buffers, descriptors) ──────
@@ -53,6 +59,9 @@ target_link_libraries(ara-gpu PUBLIC
     Vulkan::Vulkan
     GPUOpen::VulkanMemoryAllocator   # header-only VMA
 )
+target_link_libraries(ara-gpu PRIVATE
+    ara-flags
+)
 
 # ── Slang library (shader compilation) ─────────────────────────────────
 add_library(ara-slang STATIC
@@ -72,6 +81,9 @@ target_link_libraries(ara-slang PUBLIC
     ara-gpu
     Slang::Compiler
     Slang::GLSLang
+)
+target_link_libraries(ara-slang PRIVATE
+    ara-flags
 )
 
 # ── App library (application loop, rendering glue) ─────────────────────
@@ -93,6 +105,9 @@ target_link_libraries(ara-app PUBLIC
     ara-gpu
     ara-slang
 )
+target_link_libraries(ara-app PRIVATE
+    ara-flags
+)
 
 # ── Pre-compile Slang shaders to SPIR-V ───────────────────────────────
 add_slang_shader(clear_image "assets/shaders/clear_image.slang" "main")
@@ -103,6 +118,7 @@ add_executable(ara
 )
 target_link_libraries(ara PRIVATE
     ara-app
+    ara-flags
 )
 # Ensure SPIR-V is built before the executable runs
 add_dependencies(ara clear_image_spv_target)

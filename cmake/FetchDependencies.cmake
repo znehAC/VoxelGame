@@ -19,11 +19,10 @@ if(NOT glm_FOUND)
         GIT_TAG        1.0.1
         GIT_SHALLOW    TRUE
     )
-    # Header-only: just take the headers. glm's own library is built inside the
-    # project tree, where it would inherit -Werror and fail on its own warnings.
-    # Cache entry (not a plain variable): glm pins policy 3.6, so option()
-    # ignores normal variables there.
-    set(GLM_BUILD_LIBRARY OFF CACHE BOOL "glm: header-only for ara-engine" FORCE)
+    # Header-only by default: the headers are all ara-engine needs, and it keeps
+    # the build small. Cache entry (not a plain variable) so -DGLM_BUILD_LIBRARY=ON
+    # still works: glm pins policy 3.6, where option() ignores normal variables.
+    set(GLM_BUILD_LIBRARY OFF CACHE BOOL "glm: header-only for ara-engine")
     # Note: glm 1.0.1 still declares cmake_minimum_required(VERSION 3.5), so
     # CMake 4 prints a deprecation notice for _deps/glm-src during configure.
     # It is upstream's, harmless, and goes away when glm updates.
@@ -70,10 +69,17 @@ if(NOT SLANG_GLSLANG_LIB)
         list(GET _slang_glslang_candidates 0 SLANG_GLSLANG_LIB)
     endif()
 endif()
-if(NOT SLANG_INCLUDE_DIR OR NOT SLANG_COMPILER_LIB OR NOT SLANG_GLSLANG_LIB)
+if(NOT SLANG_INCLUDE_DIR OR NOT SLANG_COMPILER_LIB)
+    set(_slang_error "Slang not found at ${SLANG_ROOT}")
+elseif(NOT SLANG_GLSLANG_LIB)
+    set(_slang_error "GLSLang backend not found in ${SLANG_ROOT}/lib")
+else()
+    set(_slang_error "")
+endif()
+if(_slang_error)
     file(GLOB _slang_lib_entries RELATIVE "${SLANG_ROOT}/lib" "${SLANG_ROOT}/lib/*")
     message(FATAL_ERROR
-        "Slang not found at ${SLANG_ROOT}.\n"
+        "${_slang_error}.\n"
         "  SLANG_INCLUDE_DIR=${SLANG_INCLUDE_DIR}\n"
         "  SLANG_COMPILER_LIB=${SLANG_COMPILER_LIB}\n"
         "  SLANG_GLSLANG_LIB=${SLANG_GLSLANG_LIB}\n"

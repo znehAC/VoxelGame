@@ -17,11 +17,11 @@ swapchain. That is all it does.
 | CMake ≥ 3.28, Ninja, a C++23 compiler (GCC 16 here) | system |
 | Vulkan loader + dev headers | system (`find_package(Vulkan)`) |
 | GLFW 3.4+ | system, CMake package (`/usr/lib/cmake/glfw3`) |
-| Slang compiler + runtime | prebuilt at `/opt/shader-slang-bin` (override with `-DSLANG_ROOT=`) |
+| Slang compiler + runtime | prebuilt at `/opt/shader-slang-bin` (headers, libs and `slangc`; override with `-DSLANG_ROOT=`) |
 | glm 1.0.1 | system package if installed, else fetched by CMake |
 | VulkanMemoryAllocator 3.2.1 | fetched by CMake, pinned tag |
 
-Only glm and VMA are fetched (into `build/<preset>/_deps/`), so the **first
+Only glm and VMA are fetched (into the shared `build/_deps/`), so the **first
 configure needs network**. Nothing has to be installed system-wide.
 
 ## Build and run
@@ -39,9 +39,11 @@ cmake --build --preset release
 ```
 
 - `build/<preset>/compile_commands.json` is generated (clangd, editors, agents).
-- The project builds with `-Werror` plus a wide warning set
-  (`cmake/CompilerSettings.cmake`). Third-party headers are included as `SYSTEM`
-  so they never count; do not "fix" warnings that come from `_deps/`.
+- The project builds with `-Werror` plus a wide warning set. Those flags (and
+  `-fno-rtti`/`-fno-exceptions`) live on the `ara-flags` INTERFACE target in
+  `cmake/CompilerSettings.cmake` and are linked PRIVATE on each project target,
+  so third-party sources built in-tree never inherit them. Third-party headers
+  are included as `SYSTEM`; do not "fix" warnings that come from `_deps/`.
 - Release uses `-flto=auto`, so linking is slower than compiling.
 - `build/` is git-ignored. Never commit it.
 
@@ -104,8 +106,9 @@ executable `ara`. Link order matters; keep the dependency direction one-way.
 - glm 1.0.1 pins CMake policy 3.6, so it prints a deprecation notice during
   configure (`build/<preset>/_deps/glm-src/CMakeLists.txt`). Harmless; it is
   upstream's, not ours.
-- `GLM_BUILD_LIBRARY` is forced `OFF` in a cache entry — otherwise glm compiles
-  its own sources inside our tree, where it inherits `-Werror` and fails.
+- `GLM_BUILD_LIBRARY` defaults to `OFF` (header-only). `-DGLM_BUILD_LIBRARY=ON`
+  works if you ever need glm's compiled library; it no longer inherits our
+  warning flags, so it builds.
 - The Slang GLSLang backend has a versioned soname
   (`libslang-glslang-<version>.so`). `cmake/FetchDependencies.cmake` globs it and
   takes the highest version; set `SLANG_GLSLANG_LIB` to override.

@@ -1,12 +1,17 @@
 # ── Slang → SPIR-V compilation at build time ──────────────────────────
 
+# The Slang install prefix (SLANG_ROOT) wins; PATH is the fallback, so a machine
+# without /opt can point -DSLANG_ROOT= anywhere and still compile shaders.
 find_program(SLANGC_EXECUTABLE slangc
-    PATHS /opt/shader-slang-bin/bin
-    NO_DEFAULT_PATH
+    HINTS "${SLANG_ROOT}/bin"
 )
 
 if(NOT SLANGC_EXECUTABLE)
-    message(FATAL_ERROR "slangc not found at /opt/shader-slang-bin/bin/slangc")
+    message(FATAL_ERROR
+        "slangc not found.\n"
+        "Looked in ${SLANG_ROOT}/bin (SLANG_ROOT) and in PATH.\n"
+        "Install shader-slang-bin or set SLANG_ROOT to the install prefix."
+    )
 endif()
 
 function(add_slang_shader TARGET_NAME SHADER_SOURCE ENTRY_POINT)
