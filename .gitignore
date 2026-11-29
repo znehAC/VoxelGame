@@ -18,3 +18,21 @@ desktop.ini
 screenshots/
 captures/
 CLAUDE.md
+
+# ── C++ build artifacts ────────────────────────────────────────────
+build/
+extern/
+cmake-build-*/
+*.o
+*.so
+*.a
+
+# ── IDE ─────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ── Generated shader binaries ───────────────────────────────────────
+*.spv
