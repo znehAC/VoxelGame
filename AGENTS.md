@@ -1,0 +1,107 @@
+# AGENTS.md — working on ara-engine
+
+Practical notes for humans and coding agents. Keep it short and true.
+
+## What this is
+
+`ara-engine` is a from-scratch Vulkan voxel-engine experiment (project name
+`voxel-engine` in the repo folder). C++23, Vulkan 1.3, Slang shaders.
+Current state is **Phase 1**: open a window, create a swapchain, run a compute
+shader that fills a storage image with an animated colour, blit it to the
+swapchain. That is all it does.
+
+## Requirements
+
+| Thing | Where it comes from |
+|---|---|
+| CMake ≥ 3.28, Ninja, a C++23 compiler (GCC 16 here) | system |
+| Vulkan loader + dev headers | system (`find_package(Vulkan)`) |
+| GLFW 3.4+ | system, CMake package (`/usr/lib/cmake/glfw3`) |
+| Slang compiler + runtime | prebuilt at `/opt/shader-slang-bin` (override with `-DSLANG_ROOT=`) |
+| glm 1.0.1 | system package if installed, else fetched by CMake |
+| VulkanMemoryAllocator 3.2.1 | fetched by CMake, pinned tag |
+
+Only glm and VMA are fetched (into `build/<preset>/_deps/`), so the **first
+configure needs network**. Nothing has to be installed system-wide.
+
+## Build and run
+
+```sh
+cmake --preset debug        # configure -> build/debug
+cmake --build --preset debug
+./build/debug/src/ara       # runs from any working directory
+```
+
+```sh
+cmake --preset release      # -O3 + LTO -> build/release
+cmake --build --preset release
+./build/release/src/ara
+```
+
+- `build/<preset>/compile_commands.json` is generated (clangd, editors, agents).
+- The project builds with `-Werror` plus a wide warning set
+  (`cmake/CompilerSettings.cmake`). Third-party headers are included as `SYSTEM`
+  so they never count; do not "fix" warnings that come from `_deps/`.
+- Release uses `-flto=auto`, so linking is slower than compiling.
+- `build/` is git-ignored. Never commit it.
+
+## Shaders
+
+`assets/shaders/*.slang` are compiled to SPIR-V at build time by `slangc`
+(`cmake/ShaderBuild.cmake`) into `build/<preset>/shaders/`. The binary gets that
+absolute path as `ARA_SHADER_DIR`, so the working directory never matters. The
+Slang session's first search path is `ARA_ASSET_SHADER_DIR`
+(`assets/shaders/`), also absolute.
+
+To add a shader: call `add_slang_shader(<name> "assets/shaders/<file>.slang" <entry>)`
+in `src/CMakeLists.txt` and load `<name>.spv` from `ARA_SHADER_DIR`.
+
+## Layout
+
+```
+src/main.cpp            entry point: init, run, shutdown
+src/app/                Application: init sequence, frame loop, compute + blit
+src/core/               Base.h (types/aliases), Log, Error, Types (glm aliases)
+src/platform/           Window (GLFW), InputManager (not wired yet), Timer
+src/gpu/                VulkanContext (instance/device/swapchain), Swapchain,
+                        DescriptorManager, CommandContext, Buffer, Texture,
+                        DeviceFeatures; VMA is used through VulkanContext
+src/slang/              SlangCompiler (runtime compilation, unused for now),
+                        ShaderRegistry
+cmake/                  CompilerSettings, FetchDependencies, ShaderBuild
+```
+
+Libraries: `ara-core` → `ara-platform` → `ara-gpu` → `ara-slang` → `ara-app` →
+executable `ara`. Link order matters; keep the dependency direction one-way.
+
+## State of the code — be honest about it
+
+- No camera, no world/voxel data, no physics, no UI, no file formats.
+- `InputManager` exists but is never instantiated; only GLFW close events are used.
+- `SlangCompiler::compileFile` compiles shaders at runtime and is **dead code**
+  right now; the build-time `slangc` step is what feeds the app.
+- No tests, no CI, no CLI flags, no headless mode, no frame capture.
+- Validation layers are enabled and the first frames report known VUID errors
+  (tracked separately; they are not a build problem).
+- The swapchain is recreated on resize, the output image is reallocated with it.
+
+## Git rules
+
+- Branch `feat/ara-engine`; commits are local unless explicitly agreed.
+- **Never** run `git clean -fd` or `git checkout -- .` in this repo. They have
+  already destroyed uncommitted work once: for months the tree held a full
+  C++ rewrite while git still tracked the deleted Rust project.
+- Don't commit `build/`, `_deps/`, `*.spv` — all ignored, all disposable.
+- Never `git push` without being asked.
+
+## Gotchas
+
+- glm 1.0.1 pins CMake policy 3.6, so it prints a deprecation notice during
+  configure (`build/<preset>/_deps/glm-src/CMakeLists.txt`). Harmless; it is
+  upstream's, not ours.
+- `GLM_BUILD_LIBRARY` is forced `OFF` in a cache entry — otherwise glm compiles
+  its own sources inside our tree, where it inherits `-Werror` and fails.
+- The Slang GLSLang backend has a versioned soname
+  (`libslang-glslang-<version>.so`). `cmake/FetchDependencies.cmake` globs it and
+  takes the highest version; set `SLANG_GLSLANG_LIB` to override.
+- Scratch builds, logs and one-off scripts go to `~/dev/tmp`, never in the repo.

@@ -511,7 +511,7 @@ Result<void> VulkanContext::createSwapchain() {
     return {};
 }
 
-void VulkanContext::recreateSwapchain(const Window& window) {
+void VulkanContext::recreateSwapchain(const Window& /*window*/) {
     // Wait for device to finish
     vkDeviceWaitIdle(m_device);
 

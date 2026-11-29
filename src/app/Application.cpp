@@ -12,6 +12,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 
 // ── Construction / Destruction ────────────────────────────────────────
 
@@ -85,8 +86,11 @@ Result<void> Application::initOutputImage() {
 Result<void> Application::initPipeline() {
     VkDevice device = m_vulkan->device();
 
-    // Load pre-compiled SPIR-V (built by slangc at CMake time)
-    std::vector<u32> spv = SlangCompiler::loadSpirvFromFile("build/shaders/clear_image.spv");
+    // Load pre-compiled SPIR-V (built by slangc at CMake time; path baked in
+    // at configure time so the app runs from any working directory)
+    const std::filesystem::path shaderPath =
+        std::filesystem::path(ARA_SHADER_DIR) / "clear_image.spv";
+    std::vector<u32> spv = SlangCompiler::loadSpirvFromFile(shaderPath.string());
     if (spv.empty()) {
         LOG_ERROR("Failed to load clear_image.spv");
         return std::unexpected(ErrorCode::ShaderNotFound);

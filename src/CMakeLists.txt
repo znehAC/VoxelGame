@@ -42,6 +42,11 @@ target_include_directories(ara-gpu PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/gpu"
 )
+# VMA is third-party: include its headers as SYSTEM so they never emit warnings
+# (vk_mem_alloc.h alone is ~180 warnings under the project's warning set).
+target_include_directories(ara-gpu SYSTEM PRIVATE
+    $<TARGET_PROPERTY:GPUOpen::VulkanMemoryAllocator,INTERFACE_INCLUDE_DIRECTORIES>
+)
 target_link_libraries(ara-gpu PUBLIC
     ara-core
     ara-platform
@@ -58,6 +63,10 @@ target_include_directories(ara-slang PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/slang"
 )
+# Shader include root, so the compiler finds .slang files regardless of CWD.
+target_compile_definitions(ara-slang PRIVATE
+    ARA_ASSET_SHADER_DIR="${CMAKE_SOURCE_DIR}/assets/shaders"
+)
 target_link_libraries(ara-slang PUBLIC
     ara-core
     ara-gpu
@@ -72,6 +81,11 @@ add_library(ara-app STATIC
 target_include_directories(ara-app PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/app"
+)
+# Directory the build writes compiled SPIR-V into (see cmake/ShaderBuild.cmake),
+# so the app finds its shaders regardless of the working directory.
+target_compile_definitions(ara-app PRIVATE
+    ARA_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders"
 )
 target_link_libraries(ara-app PUBLIC
     ara-core

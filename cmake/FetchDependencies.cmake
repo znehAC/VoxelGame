@@ -7,8 +7,33 @@ find_package(Vulkan REQUIRED)
 # ── GLFW (system package) ──────────────────────────────────────────────
 find_package(glfw3 REQUIRED)
 
-# ── glm (system header-only) ───────────────────────────────────────────
-find_package(glm REQUIRED)
+# ── glm (system package if installed, else header-only FetchContent) ───
+# Prefer whatever the distribution ships; fall back to fetching 1.0.1 so a
+# clean machine configures without installing anything system-wide.
+find_package(glm QUIET)
+if(NOT glm_FOUND)
+    message(STATUS "glm not found on the system — fetching 1.0.1 (network needed on first configure)")
+    FetchContent_Declare(
+        glm
+        GIT_REPOSITORY https://github.com/g-truc/glm.git
+        GIT_TAG        1.0.1
+        GIT_SHALLOW    TRUE
+    )
+    # Header-only: just take the headers. glm's own library is built inside the
+    # project tree, where it would inherit -Werror and fail on its own warnings.
+    # Cache entry (not a plain variable): glm pins policy 3.6, so option()
+    # ignores normal variables there.
+    set(GLM_BUILD_LIBRARY OFF CACHE BOOL "glm: header-only for ara-engine" FORCE)
+    # Note: glm 1.0.1 still declares cmake_minimum_required(VERSION 3.5), so
+    # CMake 4 prints a deprecation notice for _deps/glm-src during configure.
+    # It is upstream's, harmless, and goes away when glm updates.
+    FetchContent_MakeAvailable(glm)
+
+    # glm is third-party: list its headers as SYSTEM at directory scope so CMake
+    # emits -isystem for them (instead of the plain -I the link brings along)
+    # and its warnings never land in our translation units next to -Werror.
+    include_directories(SYSTEM "${glm_SOURCE_DIR}")
+endif()
 
 # ── VulkanMemoryAllocator (header-only, FetchContent) ──────────────────
 FetchContent_Declare(
@@ -34,19 +59,28 @@ find_library(SLANG_COMPILER_LIB
     PATHS "${SLANG_ROOT}/lib"
     NO_DEFAULT_PATH
 )
-# GLSLang backend for SPIR-V emission
-find_library(SLANG_GLSLANG_LIB
-    NAMES slang-glslang-2026.14
-    PATHS "${SLANG_ROOT}/lib"
-    NO_DEFAULT_PATH
-)
+# GLSLang backend for SPIR-V emission.
+# The package ships it versioned (libslang-glslang-<version>.so), so the soname
+# changes on every Slang update: keep SLANG_GLSLANG_LIB as an explicit override,
+# otherwise take the highest version found in ${SLANG_ROOT}/lib.
+if(NOT SLANG_GLSLANG_LIB)
+    file(GLOB _slang_glslang_candidates "${SLANG_ROOT}/lib/libslang-glslang-*.so")
+    if(_slang_glslang_candidates)
+        list(SORT _slang_glslang_candidates COMPARE NATURAL ORDER DESCENDING)
+        list(GET _slang_glslang_candidates 0 SLANG_GLSLANG_LIB)
+    endif()
+endif()
 if(NOT SLANG_INCLUDE_DIR OR NOT SLANG_COMPILER_LIB OR NOT SLANG_GLSLANG_LIB)
+    file(GLOB _slang_lib_entries RELATIVE "${SLANG_ROOT}/lib" "${SLANG_ROOT}/lib/*")
     message(FATAL_ERROR
         "Slang not found at ${SLANG_ROOT}.\n"
         "  SLANG_INCLUDE_DIR=${SLANG_INCLUDE_DIR}\n"
         "  SLANG_COMPILER_LIB=${SLANG_COMPILER_LIB}\n"
         "  SLANG_GLSLANG_LIB=${SLANG_GLSLANG_LIB}\n"
-        "Install shader-slang-bin or set SLANG_ROOT to the install prefix."
+        "Contents of ${SLANG_ROOT}/lib:\n"
+        "  ${_slang_lib_entries}\n"
+        "Install shader-slang-bin or set SLANG_ROOT to the install prefix.\n"
+        "Set SLANG_GLSLANG_LIB to point at the GLSLang backend if it has an unexpected name."
     )
 endif()
 message(STATUS "Slang include: ${SLANG_INCLUDE_DIR}")

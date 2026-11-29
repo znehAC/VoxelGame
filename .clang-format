@@ -1,0 +1,5 @@
+---
+# Base on LLVM, with the project's own width and indentation.
+BasedOnStyle: LLVM
+IndentWidth: 4
+ColumnLimit: 100

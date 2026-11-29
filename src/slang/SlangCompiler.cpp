@@ -50,13 +50,15 @@ Result<void> SlangCompiler::init() {
     sessionDesc.targetCount = 1;
     sessionDesc.defaultMatrixLayoutMode = SLANG_MATRIX_LAYOUT_COLUMN_MAJOR;
 
-    // Search paths for includes
+    // Search paths for includes. The first one is absolute and baked in by
+    // CMake, so shader sources resolve the same way from any CWD.
     const char* searchPaths[] = {
+        ARA_ASSET_SHADER_DIR,
         "assets/shaders/",
         "shaders/",
     };
     sessionDesc.searchPaths = searchPaths;
-    sessionDesc.searchPathCount = 2;
+    sessionDesc.searchPathCount = 3;
 
     slang::ISession* session = nullptr;
     result = m_globalSession->createSession(sessionDesc, &session);

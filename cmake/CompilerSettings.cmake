@@ -9,6 +9,8 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 add_compile_options(-Wshadow -Wnon-virtual-dtor -Wold-style-cast)
 add_compile_options(-Wcast-align -Woverloaded-virtual -Wconversion -Wsign-conversion)
 add_compile_options(-Wno-missing-field-initializers)
+# Project code builds warning-free; anything third-party is included as SYSTEM.
+add_compile_options(-Werror)
 
 # No RTTI (we don't use it); keep exceptions off for now
 add_compile_options(-fno-rtti -fno-exceptions)
