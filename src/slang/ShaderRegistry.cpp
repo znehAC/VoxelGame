@@ -4,9 +4,11 @@
 #include "core/Log.h"
 
 void ShaderRegistry::shutdown() {
-    for (auto& [name, entry] : m_entries) {
-        if (entry.pipeline) vkDestroyPipeline(m_device, entry.pipeline, nullptr);
-        if (entry.layout)   vkDestroyPipelineLayout(m_device, entry.layout, nullptr);
+    for (auto &[name, entry] : m_entries) {
+        if (entry.pipeline)
+            vkDestroyPipeline(m_device, entry.pipeline, nullptr);
+        if (entry.layout)
+            vkDestroyPipelineLayout(m_device, entry.layout, nullptr);
     }
     m_entries.clear();
 }

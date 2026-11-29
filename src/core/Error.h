@@ -22,8 +22,7 @@ enum class ErrorCode : u32 {
     WindowCreationFailed,
 };
 
-template <typename T>
-using Result = std::expected<T, ErrorCode>;
+template <typename T> using Result = std::expected<T, ErrorCode>;
 
 // Human-readable description
-const char* errorString(ErrorCode code);
+const char *errorString(ErrorCode code);

@@ -26,13 +26,11 @@ static std::string readFile(std::string_view path) {
 
 // ── SlangCompiler ─────────────────────────────────────────────────────
 
-SlangCompiler::~SlangCompiler() {
-    shutdown();
-}
+SlangCompiler::~SlangCompiler() { shutdown(); }
 
 Result<void> SlangCompiler::init() {
     // Create global session
-    slang::IGlobalSession* globalSession = nullptr;
+    slang::IGlobalSession *globalSession = nullptr;
     SlangResult result = slang_createGlobalSession(SLANG_API_VERSION, &globalSession);
     if (SLANG_FAILED(result) || !globalSession) {
         LOG_ERROR("Failed to create Slang global session: %d", static_cast<int>(result));
@@ -52,7 +50,7 @@ Result<void> SlangCompiler::init() {
 
     // Search paths for includes. The first one is absolute and baked in by
     // CMake, so shader sources resolve the same way from any CWD.
-    const char* searchPaths[] = {
+    const char *searchPaths[] = {
         ARA_ASSET_SHADER_DIR,
         "assets/shaders/",
         "shaders/",
@@ -60,7 +58,7 @@ Result<void> SlangCompiler::init() {
     sessionDesc.searchPaths = searchPaths;
     sessionDesc.searchPathCount = 3;
 
-    slang::ISession* session = nullptr;
+    slang::ISession *session = nullptr;
     result = m_globalSession->createSession(sessionDesc, &session);
     if (SLANG_FAILED(result) || !session) {
         LOG_ERROR("Failed to create Slang session: %d", static_cast<int>(result));
@@ -83,10 +81,8 @@ void SlangCompiler::shutdown() {
     }
 }
 
-Result<std::vector<u32>> SlangCompiler::compileFile(
-    std::string_view sourcePath,
-    std::string_view entryPoint)
-{
+Result<std::vector<u32>> SlangCompiler::compileFile(std::string_view sourcePath,
+                                                    std::string_view entryPoint) {
     if (!m_session) {
         return std::unexpected(ErrorCode::SlangCompileFailed);
     }
@@ -98,11 +94,9 @@ Result<std::vector<u32>> SlangCompiler::compileFile(
     }
 
     // Create a module from source string
-    slang::IModule* module = m_session->loadModuleFromSourceString(
-        "shader",
-        sourcePath.data(),
-        source.c_str(),
-        nullptr); // diagnostics
+    slang::IModule *module =
+        m_session->loadModuleFromSourceString("shader", sourcePath.data(), source.c_str(),
+                                              nullptr); // diagnostics
 
     if (!module) {
         LOG_ERROR("Slang: failed to load module from %s", sourcePath.data());
@@ -110,41 +104,39 @@ Result<std::vector<u32>> SlangCompiler::compileFile(
     }
 
     // ── Create composite component type from the module ─────────
-    slang::IComponentType* components[] = { module };
-    slang::IComponentType* composed = nullptr;
+    slang::IComponentType *components[] = {module};
+    slang::IComponentType *composed = nullptr;
     {
-        slang::IBlob* diagnostics = nullptr;
-        SlangResult result = m_session->createCompositeComponentType(
-            components, 1, &composed, &diagnostics);
+        slang::IBlob *diagnostics = nullptr;
+        SlangResult result =
+            m_session->createCompositeComponentType(components, 1, &composed, &diagnostics);
 
         if (SLANG_FAILED(result)) {
             if (diagnostics) {
-                LOG_ERROR("Slang: %s",
-                    static_cast<const char*>(diagnostics->getBufferPointer()));
+                LOG_ERROR("Slang: %s", static_cast<const char *>(diagnostics->getBufferPointer()));
                 diagnostics->release();
             }
             module->release();
             return std::unexpected(ErrorCode::SlangCompileFailed);
         }
         if (diagnostics && diagnostics->getBufferSize() > 0) {
-            LOG_DEBUG("Slang diag: %s",
-                static_cast<const char*>(diagnostics->getBufferPointer()));
+            LOG_DEBUG("Slang diag: %s", static_cast<const char *>(diagnostics->getBufferPointer()));
             diagnostics->release();
         }
     }
 
     // ── Get SPIR-V code (entry point index 0, target index 0) ───
     // For a single-entry-point compute shader, index 0 is sufficient
-    slang::IBlob* spvBlob = nullptr;
+    slang::IBlob *spvBlob = nullptr;
     {
-        slang::IBlob* diagnostics = nullptr;
-        SlangResult compileResult = composed->getEntryPointCode(
-            0, /*targetIndex=*/0, &spvBlob, &diagnostics);
+        slang::IBlob *diagnostics = nullptr;
+        SlangResult compileResult =
+            composed->getEntryPointCode(0, /*targetIndex=*/0, &spvBlob, &diagnostics);
 
         if (SLANG_FAILED(compileResult)) {
             if (diagnostics) {
                 LOG_ERROR("Slang compile error: %s",
-                    static_cast<const char*>(diagnostics->getBufferPointer()));
+                          static_cast<const char *>(diagnostics->getBufferPointer()));
                 diagnostics->release();
             }
             composed->release();
@@ -153,8 +145,7 @@ Result<std::vector<u32>> SlangCompiler::compileFile(
         }
 
         if (diagnostics && diagnostics->getBufferSize() > 0) {
-            LOG_DEBUG("Slang: %s",
-                static_cast<const char*>(diagnostics->getBufferPointer()));
+            LOG_DEBUG("Slang: %s", static_cast<const char *>(diagnostics->getBufferPointer()));
             diagnostics->release();
         }
     }
@@ -175,22 +166,19 @@ Result<std::vector<u32>> SlangCompiler::compileFile(
     composed->release();
     module->release();
 
-    LOG_INFO("Compiled %s:%s → %zu bytes SPIR-V",
-        sourcePath.data(), entryPoint.data(), spvSize);
+    LOG_INFO("Compiled %s:%s → %zu bytes SPIR-V", sourcePath.data(), entryPoint.data(), spvSize);
 
     return spirv;
 }
 
-Result<VkPipeline> SlangCompiler::createComputePipeline(
-    VkDevice device,
-    const std::vector<u32>& spirv,
-    VkPipelineLayout layout)
-{
+Result<VkPipeline> SlangCompiler::createComputePipeline(VkDevice device,
+                                                        const std::vector<u32> &spirv,
+                                                        VkPipelineLayout layout) {
     // Create shader module
     VkShaderModuleCreateInfo smInfo{};
-    smInfo.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     smInfo.codeSize = spirv.size() * sizeof(u32);
-    smInfo.pCode    = spirv.data();
+    smInfo.pCode = spirv.data();
 
     VkShaderModule shaderModule = VK_NULL_HANDLE;
     VkResult result = vkCreateShaderModule(device, &smInfo, nullptr, &shaderModule);
@@ -201,12 +189,12 @@ Result<VkPipeline> SlangCompiler::createComputePipeline(
 
     // Create compute pipeline
     VkComputePipelineCreateInfo pipeInfo{};
-    pipeInfo.sType  = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    pipeInfo.stage.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    pipeInfo.stage.stage  = VK_SHADER_STAGE_COMPUTE_BIT;
+    pipeInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    pipeInfo.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    pipeInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     pipeInfo.stage.module = shaderModule;
-    pipeInfo.stage.pName  = "main"; // Entry point name for Vulkan
-    pipeInfo.layout       = layout;
+    pipeInfo.stage.pName = "main"; // Entry point name for Vulkan
+    pipeInfo.layout = layout;
 
     VkPipeline pipeline = VK_NULL_HANDLE;
     result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeInfo, nullptr, &pipeline);
@@ -231,23 +219,22 @@ std::vector<u32> SlangCompiler::loadSpirvFromFile(std::string_view path) {
     size_t fileSize = static_cast<size_t>(file.tellg());
     std::vector<u32> spirv(fileSize / sizeof(u32));
     file.seekg(0);
-    file.read(reinterpret_cast<char*>(spirv.data()), static_cast<std::streamsize>(fileSize));
+    file.read(reinterpret_cast<char *>(spirv.data()), static_cast<std::streamsize>(fileSize));
     LOG_INFO("Loaded SPIR-V: %s (%zu bytes)", path.data(), fileSize);
     return spirv;
 }
 
-Result<VkShaderModule> SlangCompiler::createShaderModule(
-    VkDevice device,
-    std::string_view sourcePath,
-    std::string_view entryPoint)
-{
+Result<VkShaderModule> SlangCompiler::createShaderModule(VkDevice device,
+                                                         std::string_view sourcePath,
+                                                         std::string_view entryPoint) {
     auto spv = compileFile(sourcePath, entryPoint);
-    if (!spv) return std::unexpected(spv.error());
+    if (!spv)
+        return std::unexpected(spv.error());
 
     VkShaderModuleCreateInfo smInfo{};
-    smInfo.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     smInfo.codeSize = spv->size() * sizeof(u32);
-    smInfo.pCode    = spv->data();
+    smInfo.pCode = spv->data();
 
     VkShaderModule module = VK_NULL_HANDLE;
     VkResult result = vkCreateShaderModule(device, &smInfo, nullptr, &module);

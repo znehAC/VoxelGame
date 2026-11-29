@@ -5,7 +5,7 @@
 #include <vulkan/vulkan.h>
 
 class DescriptorManager {
-public:
+  public:
     DescriptorManager() = default;
     ~DescriptorManager();
 
@@ -20,7 +20,7 @@ public:
 
     VkDescriptorPool pool() const { return m_pool; }
 
-private:
-    VkDevice         m_device = VK_NULL_HANDLE;
-    VkDescriptorPool m_pool   = VK_NULL_HANDLE;
+  private:
+    VkDevice m_device = VK_NULL_HANDLE;
+    VkDescriptorPool m_pool = VK_NULL_HANDLE;
 };

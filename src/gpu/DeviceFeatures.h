@@ -12,7 +12,7 @@ struct DeviceFeatures {
     DeviceFeatures();
 
     // Build the pNext chain for VkDeviceCreateInfo
-    const void* buildChain() const;
+    const void *buildChain() const;
 
     // Query supported features from a physical device
     static DeviceFeatures query(VkPhysicalDevice physDev);

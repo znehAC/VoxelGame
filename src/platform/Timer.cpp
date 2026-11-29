@@ -5,7 +5,7 @@
 void Timer::start() {
     auto now = Clock::now();
     if (m_frameCount == 0) {
-        m_lastTime  = now;
+        m_lastTime = now;
         m_startTime = now;
     }
     std::chrono::duration<f64> diff = now - m_lastTime;

@@ -6,15 +6,13 @@
 #define GLFW_INCLUDE_VULKAN
 #include <GLFW/glfw3.h>
 
-static void glfwErrorCallback(int error, const char* description) {
+static void glfwErrorCallback(int error, const char *description) {
     LOG_ERROR("GLFW error %d: %s", error, description);
 }
 
-void Window::setErrorCallback() {
-    glfwSetErrorCallback(glfwErrorCallback);
-}
+void Window::setErrorCallback() { glfwSetErrorCallback(glfwErrorCallback); }
 
-Result<void> Window::init(u32 width, u32 height, const char* title) {
+Result<void> Window::init(u32 width, u32 height, const char *title) {
     if (!glfwInit()) {
         return std::unexpected(ErrorCode::WindowCreationFailed);
     }
@@ -23,13 +21,8 @@ Result<void> Window::init(u32 width, u32 height, const char* title) {
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
 
-    m_window = glfwCreateWindow(
-        static_cast<int>(width),
-        static_cast<int>(height),
-        title,
-        nullptr,
-        nullptr
-    );
+    m_window = glfwCreateWindow(static_cast<int>(width), static_cast<int>(height), title, nullptr,
+                                nullptr);
 
     if (!m_window) {
         glfwTerminate();
@@ -48,18 +41,14 @@ void Window::shutdown() {
     glfwTerminate();
 }
 
-void Window::pollEvents() {
-    glfwPollEvents();
-}
+void Window::pollEvents() { glfwPollEvents(); }
 
-bool Window::shouldClose() const {
-    return glfwWindowShouldClose(m_window) != 0;
-}
+bool Window::shouldClose() const { return glfwWindowShouldClose(m_window) != 0; }
 
-void Window::framebufferSize(u32& width, u32& height) const {
+void Window::framebufferSize(u32 &width, u32 &height) const {
     int w, h;
     glfwGetFramebufferSize(m_window, &w, &h);
-    width  = static_cast<u32>(std::max(w, 1));
+    width = static_cast<u32>(std::max(w, 1));
     height = static_cast<u32>(std::max(h, 1));
 }
 
@@ -73,8 +62,8 @@ Result<VkSurfaceKHR> Window::createSurface(VkInstance instance) const {
     return surface;
 }
 
-std::vector<const char*> Window::requiredVulkanExtensions() {
+std::vector<const char *> Window::requiredVulkanExtensions() {
     u32 count = 0;
-    const char** extensions = glfwGetRequiredInstanceExtensions(&count);
+    const char **extensions = glfwGetRequiredInstanceExtensions(&count);
     return {extensions, extensions + count};
 }

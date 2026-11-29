@@ -2,12 +2,12 @@
 // ara-engine: cache for compiled shader modules (future: hot-reload)
 
 #include "core/Base.h"
-#include <vulkan/vulkan.h>
-#include <unordered_map>
 #include <string>
+#include <unordered_map>
+#include <vulkan/vulkan.h>
 
 class ShaderRegistry {
-public:
+  public:
     void init(VkDevice device) { m_device = device; }
     void shutdown();
 
@@ -15,15 +15,15 @@ public:
     void insert(std::string_view name, VkPipelineLayout layout, VkPipeline pipeline);
 
     // Lookup
-    VkPipeline       pipeline(std::string_view name) const;
+    VkPipeline pipeline(std::string_view name) const;
     VkPipelineLayout layout(std::string_view name) const;
 
-private:
+  private:
     VkDevice m_device = VK_NULL_HANDLE;
 
     struct Entry {
-        VkPipelineLayout layout   = VK_NULL_HANDLE;
-        VkPipeline       pipeline = VK_NULL_HANDLE;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkPipeline pipeline = VK_NULL_HANDLE;
     };
     std::unordered_map<std::string, Entry> m_entries;
 };

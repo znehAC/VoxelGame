@@ -5,7 +5,7 @@
 #include <GLFW/glfw3.h>
 #include <algorithm>
 
-void InputManager::init(GLFWwindow* window) {
+void InputManager::init(GLFWwindow *window) {
     m_window = window;
     m_keyState.fill(0);
     m_prevKeyState.fill(0);
@@ -50,28 +50,27 @@ bool InputManager::keyDown(int key) const {
 }
 
 bool InputManager::keyPressed(int key) const {
-    return static_cast<u32>(key) < kMaxKeys
-        && m_keyState[static_cast<u32>(key)] != 0
-        && m_prevKeyState[static_cast<u32>(key)] == 0;
+    return static_cast<u32>(key) < kMaxKeys && m_keyState[static_cast<u32>(key)] != 0 &&
+           m_prevKeyState[static_cast<u32>(key)] == 0;
 }
 
 bool InputManager::keyReleased(int key) const {
-    return static_cast<u32>(key) < kMaxKeys
-        && m_keyState[static_cast<u32>(key)] == 0
-        && m_prevKeyState[static_cast<u32>(key)] != 0;
+    return static_cast<u32>(key) < kMaxKeys && m_keyState[static_cast<u32>(key)] == 0 &&
+           m_prevKeyState[static_cast<u32>(key)] != 0;
 }
 
-void InputManager::mousePos(double& x, double& y) const {
+void InputManager::mousePos(double &x, double &y) const {
     x = m_mouseX;
     y = m_mouseY;
 }
 
-void InputManager::mouseDelta(double& dx, double& dy) const {
+void InputManager::mouseDelta(double &dx, double &dy) const {
     dx = m_mouseX - m_prevMouseX;
     dy = m_mouseY - m_prevMouseY;
 }
 
 bool InputManager::mouseButtonDown(int button) const {
-    if (!m_window) return false;
+    if (!m_window)
+        return false;
     return glfwGetMouseButton(m_window, button) == GLFW_PRESS;
 }

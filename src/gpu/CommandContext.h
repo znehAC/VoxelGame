@@ -5,7 +5,7 @@
 #include <vulkan/vulkan.h>
 
 class CommandContext {
-public:
+  public:
     CommandContext() = default;
 
     // Mostly handled by VulkanContext; placeholder for future compute-only pool
@@ -14,6 +14,6 @@ public:
 
     VkDevice device() const { return m_device; }
 
-private:
+  private:
     VkDevice m_device = VK_NULL_HANDLE;
 };

@@ -6,58 +6,52 @@
 #define VMA_IMPLEMENTATION
 #include <vk_mem_alloc.h>
 
+#include "core/Log.h"
 #include "gpu/VulkanContext.h"
 #include "platform/Window.h"
-#include "core/Log.h"
 
-#include <vector>
-#include <cstring>
 #include <algorithm>
+#include <cstring>
+#include <vector>
 
 // ── Debug messenger (VK_EXT_debug_utils) ──────────────────────────────
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
-    VkDebugUtilsMessageSeverityFlagBitsEXT severity,
-    VkDebugUtilsMessageTypeFlagsEXT /*type*/,
-    const VkDebugUtilsMessengerCallbackDataEXT* data,
-    void* /*userData*/)
-{
-    const char* sev = "INFO";
-    if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT)   sev = "ERROR";
-    else if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) sev = "WARN";
-    else if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT) sev = "DEBUG";
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT /*type*/,
+    const VkDebugUtilsMessengerCallbackDataEXT *data, void * /*userData*/) {
+    const char *sev = "INFO";
+    if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT)
+        sev = "ERROR";
+    else if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)
+        sev = "WARN";
+    else if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT)
+        sev = "DEBUG";
 
     LOG_DEBUG("VK[%s] %s", sev, data->pMessage);
     return VK_FALSE;
 }
 
-static VkResult createDebugMessenger(
-    VkInstance instance,
-    VkDebugUtilsMessengerEXT* messenger)
-{
-    auto vkCreateDebugUtilsMessengerEXT =
-        reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
-            vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"));
-    if (!vkCreateDebugUtilsMessengerEXT) return VK_ERROR_EXTENSION_NOT_PRESENT;
+static VkResult createDebugMessenger(VkInstance instance, VkDebugUtilsMessengerEXT *messenger) {
+    auto vkCreateDebugUtilsMessengerEXT = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
+        vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"));
+    if (!vkCreateDebugUtilsMessengerEXT)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
 
     VkDebugUtilsMessengerCreateInfoEXT info{};
     info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
-    info.messageSeverity =
-        VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
-        VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
-    info.messageType =
-        VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
-        VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
-        VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+    info.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+                           VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+    info.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                       VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                       VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
     info.pfnUserCallback = debugCallback;
 
     return vkCreateDebugUtilsMessengerEXT(instance, &info, nullptr, messenger);
 }
 
 static void destroyDebugMessenger(VkInstance instance, VkDebugUtilsMessengerEXT messenger) {
-    auto vkDestroyDebugUtilsMessengerEXT =
-        reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
-            vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT"));
+    auto vkDestroyDebugUtilsMessengerEXT = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+        vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT"));
     if (vkDestroyDebugUtilsMessengerEXT) {
         vkDestroyDebugUtilsMessengerEXT(instance, messenger, nullptr);
     }
@@ -65,43 +59,49 @@ static void destroyDebugMessenger(VkInstance instance, VkDebugUtilsMessengerEXT 
 
 // ── VulkanContext ─────────────────────────────────────────────────────
 
-VulkanContext::~VulkanContext() {
-    shutdown();
-}
+VulkanContext::~VulkanContext() { shutdown(); }
 
-Result<void> VulkanContext::init(const Window& window, bool enableValidation) {
+Result<void> VulkanContext::init(const Window &window, bool enableValidation) {
     // 1. Instance
     auto r = createInstance(enableValidation);
-    if (!r) return r;
+    if (!r)
+        return r;
 
     // 2. Surface
     r = createSurface(window);
-    if (!r) return r;
+    if (!r)
+        return r;
 
     // 3. Physical device
     r = pickPhysicalDevice();
-    if (!r) return r;
+    if (!r)
+        return r;
 
     // 4. Query + create logical device
     DeviceFeatures features = DeviceFeatures::query(m_physicalDevice);
     r = createDevice(features);
-    if (!r) return r;
+    if (!r)
+        return r;
 
     // 5. VMA
     r = createVmaAllocator();
-    if (!r) return r;
+    if (!r)
+        return r;
 
     // 6. Swapchain
     r = createSwapchain();
-    if (!r) return r;
+    if (!r)
+        return r;
 
     // 7. Sync objects
     r = createSyncObjects();
-    if (!r) return r;
+    if (!r)
+        return r;
 
     // 8. Command pool + buffers
     r = createCommandPool();
-    if (!r) return r;
+    if (!r)
+        return r;
 
     LOG_INFO("VulkanContext initialized successfully");
     return {};
@@ -111,23 +111,35 @@ void VulkanContext::shutdown() {
     if (m_device) {
         vkDeviceWaitIdle(m_device);
 
-        for (auto& frame : m_frames) {
-            if (frame.commandPool)   vkDestroyCommandPool(m_device, frame.commandPool, nullptr);
-            if (frame.fence)         vkDestroyFence(m_device, frame.fence, nullptr);
-            if (frame.imageAvailable) vkDestroySemaphore(m_device, frame.imageAvailable, nullptr);
-            if (frame.renderFinished) vkDestroySemaphore(m_device, frame.renderFinished, nullptr);
+        for (auto &frame : m_frames) {
+            if (frame.commandPool)
+                vkDestroyCommandPool(m_device, frame.commandPool, nullptr);
+            if (frame.fence)
+                vkDestroyFence(m_device, frame.fence, nullptr);
+            if (frame.imageAvailable)
+                vkDestroySemaphore(m_device, frame.imageAvailable, nullptr);
+            if (frame.renderFinished)
+                vkDestroySemaphore(m_device, frame.renderFinished, nullptr);
         }
         m_frames = {};
 
-        for (auto& view : m_swapchainViews) { vkDestroyImageView(m_device, view, nullptr); }
+        for (auto &view : m_swapchainViews) {
+            vkDestroyImageView(m_device, view, nullptr);
+        }
         m_swapchainViews.clear();
-        if (m_swapchain) { vkDestroySwapchainKHR(m_device, m_swapchain, nullptr); }
+        if (m_swapchain) {
+            vkDestroySwapchainKHR(m_device, m_swapchain, nullptr);
+        }
         m_swapchain = VK_NULL_HANDLE;
 
-        if (m_vmaAllocator) { vmaDestroyAllocator(m_vmaAllocator); }
+        if (m_vmaAllocator) {
+            vmaDestroyAllocator(m_vmaAllocator);
+        }
         m_vmaAllocator = VK_NULL_HANDLE;
 
-        if (m_surface) { vkDestroySurfaceKHR(m_instance, m_surface, nullptr); }
+        if (m_surface) {
+            vkDestroySurfaceKHR(m_instance, m_surface, nullptr);
+        }
         m_surface = VK_NULL_HANDLE;
 
         if (m_debugMessenger) {
@@ -146,17 +158,16 @@ void VulkanContext::shutdown() {
 
 // ── Frame cycle ───────────────────────────────────────────────────────
 
-void VulkanContext::beginFrame(u32& imageIndex) {
-    auto& frame = m_frames[m_frameIndex];
+void VulkanContext::beginFrame(u32 &imageIndex) {
+    auto &frame = m_frames[m_frameIndex];
 
     // Wait for the GPU to finish using this frame's resources
     vkWaitForFences(m_device, 1, &frame.fence, VK_TRUE, UINT64_MAX);
     vkResetFences(m_device, 1, &frame.fence);
 
     // Acquire next swapchain image
-    VkResult result = vkAcquireNextImageKHR(
-        m_device, m_swapchain, UINT64_MAX,
-        frame.imageAvailable, VK_NULL_HANDLE, &imageIndex);
+    VkResult result = vkAcquireNextImageKHR(m_device, m_swapchain, UINT64_MAX, frame.imageAvailable,
+                                            VK_NULL_HANDLE, &imageIndex);
 
     if (result == VK_ERROR_OUT_OF_DATE_KHR) {
         // Swapchain needs recreation — handled by caller
@@ -181,7 +192,7 @@ void VulkanContext::endFrame(u32 imageIndex) {
         return;
     }
 
-    auto& frame = m_frames[m_frameIndex];
+    auto &frame = m_frames[m_frameIndex];
 
     // End command buffer
     vkEndCommandBuffer(frame.commandBuffer);
@@ -189,25 +200,25 @@ void VulkanContext::endFrame(u32 imageIndex) {
     // Submit
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     VkSubmitInfo submit{};
-    submit.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submit.waitSemaphoreCount   = 1;
-    submit.pWaitSemaphores      = &frame.imageAvailable;
-    submit.pWaitDstStageMask    = &waitStage;
-    submit.commandBufferCount   = 1;
-    submit.pCommandBuffers      = &frame.commandBuffer;
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.waitSemaphoreCount = 1;
+    submit.pWaitSemaphores = &frame.imageAvailable;
+    submit.pWaitDstStageMask = &waitStage;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &frame.commandBuffer;
     submit.signalSemaphoreCount = 1;
-    submit.pSignalSemaphores    = &frame.renderFinished;
+    submit.pSignalSemaphores = &frame.renderFinished;
 
     VK_CHECK(vkQueueSubmit(m_graphicsQueue, 1, &submit, frame.fence));
 
     // Present
     VkPresentInfoKHR present{};
-    present.sType              = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     present.waitSemaphoreCount = 1;
-    present.pWaitSemaphores    = &frame.renderFinished;
-    present.swapchainCount     = 1;
-    present.pSwapchains        = &m_swapchain;
-    present.pImageIndices      = &imageIndex;
+    present.pWaitSemaphores = &frame.renderFinished;
+    present.swapchainCount = 1;
+    present.pSwapchains = &m_swapchain;
+    present.pImageIndices = &imageIndex;
 
     VkResult result = vkQueuePresentKHR(m_graphicsQueue, &present);
     if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
@@ -236,20 +247,18 @@ VkImage VulkanContext::swapchainImage(u32 index) const {
 Result<void> VulkanContext::createInstance(bool enableValidation) {
     u32 apiVersion;
     vkEnumerateInstanceVersion(&apiVersion);
-    LOG_INFO("Vulkan instance version: %u.%u.%u",
-             VK_API_VERSION_MAJOR(apiVersion),
-             VK_API_VERSION_MINOR(apiVersion),
-             VK_API_VERSION_PATCH(apiVersion));
+    LOG_INFO("Vulkan instance version: %u.%u.%u", VK_API_VERSION_MAJOR(apiVersion),
+             VK_API_VERSION_MINOR(apiVersion), VK_API_VERSION_PATCH(apiVersion));
 
     ARA_ASSERT(apiVersion >= VK_API_VERSION_1_3, "Vulkan 1.3+ required");
 
     VkApplicationInfo appInfo{};
-    appInfo.sType              = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    appInfo.pApplicationName   = "Ara Engine";
+    appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    appInfo.pApplicationName = "Ara Engine";
     appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
-    appInfo.pEngineName        = "Ara";
-    appInfo.engineVersion      = VK_MAKE_VERSION(1, 0, 0);
-    appInfo.apiVersion         = VK_API_VERSION_1_3;
+    appInfo.pEngineName = "Ara";
+    appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
+    appInfo.apiVersion = VK_API_VERSION_1_3;
 
     // Required extensions from GLFW
     auto requiredExtensions = Window::requiredVulkanExtensions();
@@ -260,13 +269,13 @@ Result<void> VulkanContext::createInstance(bool enableValidation) {
     }
 
     VkInstanceCreateInfo info{};
-    info.sType                   = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    info.pApplicationInfo        = &appInfo;
-    info.enabledExtensionCount   = static_cast<u32>(requiredExtensions.size());
+    info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    info.pApplicationInfo = &appInfo;
+    info.enabledExtensionCount = static_cast<u32>(requiredExtensions.size());
     info.ppEnabledExtensionNames = requiredExtensions.data();
 
     // Validation layers
-    const char* validationLayer = "VK_LAYER_KHRONOS_validation";
+    const char *validationLayer = "VK_LAYER_KHRONOS_validation";
     if (enableValidation) {
         // Check if layer is available
         u32 layerCount = 0;
@@ -275,11 +284,14 @@ Result<void> VulkanContext::createInstance(bool enableValidation) {
         vkEnumerateInstanceLayerProperties(&layerCount, layers.data());
 
         bool found = false;
-        for (auto& l : layers) {
-            if (std::strcmp(l.layerName, validationLayer) == 0) { found = true; break; }
+        for (auto &l : layers) {
+            if (std::strcmp(l.layerName, validationLayer) == 0) {
+                found = true;
+                break;
+            }
         }
         if (found) {
-            info.enabledLayerCount   = 1;
+            info.enabledLayerCount = 1;
             info.ppEnabledLayerNames = &validationLayer;
             LOG_INFO("Validation layers enabled");
         } else {
@@ -315,7 +327,7 @@ Result<void> VulkanContext::pickPhysicalDevice() {
     vkEnumeratePhysicalDevices(m_instance, &count, devices.data());
 
     // Prefer discrete GPU
-    for (auto& dev : devices) {
+    for (auto &dev : devices) {
         VkPhysicalDeviceProperties props;
         vkGetPhysicalDeviceProperties(dev, &props);
 
@@ -353,9 +365,10 @@ Result<void> VulkanContext::pickPhysicalDevice() {
     // Verify present support on the selected queue family
     if (m_surface != VK_NULL_HANDLE) {
         VkBool32 presentSupport = VK_FALSE;
-        vkGetPhysicalDeviceSurfaceSupportKHR(
-            m_physicalDevice, m_gfxQueueFamily, m_surface, &presentSupport);
-        ARA_ASSERT(presentSupport, "Surface does not support presentation on selected queue family");
+        vkGetPhysicalDeviceSurfaceSupportKHR(m_physicalDevice, m_gfxQueueFamily, m_surface,
+                                             &presentSupport);
+        ARA_ASSERT(presentSupport,
+                   "Surface does not support presentation on selected queue family");
     }
 
     return {};
@@ -363,27 +376,27 @@ Result<void> VulkanContext::pickPhysicalDevice() {
 
 // ── Device creation ───────────────────────────────────────────────────
 
-Result<void> VulkanContext::createDevice(const DeviceFeatures& features) {
+Result<void> VulkanContext::createDevice(const DeviceFeatures &features) {
     // Queue priority
     f32 queuePriority = 1.0f;
     VkDeviceQueueCreateInfo queueInfo{};
-    queueInfo.sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    queueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
     queueInfo.queueFamilyIndex = m_gfxQueueFamily;
-    queueInfo.queueCount       = 1;
+    queueInfo.queueCount = 1;
     queueInfo.pQueuePriorities = &queuePriority;
 
     // Device extensions
-    std::vector<const char*> deviceExtensions = {
+    std::vector<const char *> deviceExtensions = {
         VK_KHR_SWAPCHAIN_EXTENSION_NAME,
     };
 
     VkDeviceCreateInfo info{};
-    info.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    info.queueCreateInfoCount    = 1;
-    info.pQueueCreateInfos       = &queueInfo;
-    info.enabledExtensionCount   = static_cast<u32>(deviceExtensions.size());
+    info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    info.queueCreateInfoCount = 1;
+    info.pQueueCreateInfos = &queueInfo;
+    info.enabledExtensionCount = static_cast<u32>(deviceExtensions.size());
     info.ppEnabledExtensionNames = deviceExtensions.data();
-    info.pNext                   = features.buildChain();
+    info.pNext = features.buildChain();
 
     VkResult result = vkCreateDevice(m_physicalDevice, &info, nullptr, &m_device);
     if (result != VK_SUCCESS) {
@@ -401,9 +414,9 @@ Result<void> VulkanContext::createDevice(const DeviceFeatures& features) {
 Result<void> VulkanContext::createVmaAllocator() {
     VmaAllocatorCreateInfo info{};
     info.vulkanApiVersion = VK_API_VERSION_1_3;
-    info.instance         = m_instance;
-    info.physicalDevice   = m_physicalDevice;
-    info.device           = m_device;
+    info.instance = m_instance;
+    info.physicalDevice = m_physicalDevice;
+    info.device = m_device;
 
     VkResult result = vmaCreateAllocator(&info, &m_vmaAllocator);
     if (result != VK_SUCCESS) {
@@ -415,7 +428,7 @@ Result<void> VulkanContext::createVmaAllocator() {
 
 // ── Surface ───────────────────────────────────────────────────────────
 
-Result<void> VulkanContext::createSurface(const Window& window) {
+Result<void> VulkanContext::createSurface(const Window &window) {
     auto surfaceResult = window.createSurface(m_instance);
     if (!surfaceResult) {
         return std::unexpected(surfaceResult.error());
@@ -438,7 +451,7 @@ Result<void> VulkanContext::createSwapchain() {
 
     m_swapchainFormat = VK_FORMAT_B8G8R8A8_UNORM;
     VkColorSpaceKHR colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-    for (auto& fmt : formats) {
+    for (auto &fmt : formats) {
         if (fmt.format == VK_FORMAT_B8G8R8A8_UNORM &&
             fmt.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
             m_swapchainFormat = fmt.format;
@@ -452,29 +465,31 @@ Result<void> VulkanContext::createSwapchain() {
     if (caps.currentExtent.width == UINT32_MAX) {
         m_swapchainExtent = {1920, 1080};
     }
-    m_swapchainExtent.width  = std::clamp(m_swapchainExtent.width, caps.minImageExtent.width, caps.maxImageExtent.width);
-    m_swapchainExtent.height = std::clamp(m_swapchainExtent.height, caps.minImageExtent.height, caps.maxImageExtent.height);
+    m_swapchainExtent.width =
+        std::clamp(m_swapchainExtent.width, caps.minImageExtent.width, caps.maxImageExtent.width);
+    m_swapchainExtent.height = std::clamp(m_swapchainExtent.height, caps.minImageExtent.height,
+                                          caps.maxImageExtent.height);
 
     // Image count
     u32 imageCount = std::min(caps.minImageCount + 1, caps.maxImageCount);
 
     VkSwapchainCreateInfoKHR info{};
-    info.sType            = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
-    info.surface          = m_surface;
-    info.minImageCount    = imageCount;
-    info.imageFormat      = m_swapchainFormat;
-    info.imageColorSpace  = colorSpace;
-    info.imageExtent      = m_swapchainExtent;
+    info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    info.surface = m_surface;
+    info.minImageCount = imageCount;
+    info.imageFormat = m_swapchainFormat;
+    info.imageColorSpace = colorSpace;
+    info.imageExtent = m_swapchainExtent;
     info.imageArrayLayers = 1;
-    info.imageUsage       = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.queueFamilyIndexCount = 1;
-    info.pQueueFamilyIndices   = &m_gfxQueueFamily;
-    info.preTransform     = caps.currentTransform;
-    info.compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    info.presentMode      = VK_PRESENT_MODE_FIFO_KHR;
-    info.clipped          = VK_TRUE;
-    info.oldSwapchain     = VK_NULL_HANDLE;
+    info.pQueueFamilyIndices = &m_gfxQueueFamily;
+    info.preTransform = caps.currentTransform;
+    info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    info.clipped = VK_TRUE;
+    info.oldSwapchain = VK_NULL_HANDLE;
 
     VkResult result = vkCreateSwapchainKHR(m_device, &info, nullptr, &m_swapchain);
     if (result != VK_SUCCESS) {
@@ -485,38 +500,39 @@ Result<void> VulkanContext::createSwapchain() {
     // Get images
     vkGetSwapchainImagesKHR(m_device, m_swapchain, &m_swapchainImageCount, nullptr);
     m_swapchainImages.resize(m_swapchainImageCount);
-    vkGetSwapchainImagesKHR(m_device, m_swapchain, &m_swapchainImageCount, m_swapchainImages.data());
+    vkGetSwapchainImagesKHR(m_device, m_swapchain, &m_swapchainImageCount,
+                            m_swapchainImages.data());
 
     // Create image views
     m_swapchainViews.resize(m_swapchainImageCount);
     for (u32 i = 0; i < m_swapchainImageCount; ++i) {
         VkImageViewCreateInfo viewInfo{};
-        viewInfo.sType      = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        viewInfo.image      = m_swapchainImages[i];
-        viewInfo.viewType   = VK_IMAGE_VIEW_TYPE_2D;
-        viewInfo.format     = m_swapchainFormat;
+        viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        viewInfo.image = m_swapchainImages[i];
+        viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        viewInfo.format = m_swapchainFormat;
         viewInfo.components = {VK_COMPONENT_SWIZZLE_IDENTITY};
         viewInfo.subresourceRange = {
-            .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-            .baseMipLevel   = 0,
-            .levelCount     = 1,
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .baseMipLevel = 0,
+            .levelCount = 1,
             .baseArrayLayer = 0,
-            .layerCount     = 1,
+            .layerCount = 1,
         };
         VK_CHECK(vkCreateImageView(m_device, &viewInfo, nullptr, &m_swapchainViews[i]));
     }
 
-    LOG_INFO("Swapchain created: %ux%u, %u images",
-             m_swapchainExtent.width, m_swapchainExtent.height, m_swapchainImageCount);
+    LOG_INFO("Swapchain created: %ux%u, %u images", m_swapchainExtent.width,
+             m_swapchainExtent.height, m_swapchainImageCount);
     return {};
 }
 
-void VulkanContext::recreateSwapchain(const Window& /*window*/) {
+void VulkanContext::recreateSwapchain(const Window & /*window*/) {
     // Wait for device to finish
     vkDeviceWaitIdle(m_device);
 
     // Destroy old swapchain views
-    for (auto& view : m_swapchainViews) {
+    for (auto &view : m_swapchainViews) {
         vkDestroyImageView(m_device, view, nullptr);
     }
     m_swapchainViews.clear();
@@ -532,26 +548,26 @@ void VulkanContext::recreateSwapchain(const Window& /*window*/) {
     if (caps.currentExtent.width == UINT32_MAX || caps.currentExtent.height == UINT32_MAX) {
         m_swapchainExtent = prevExtent; // Keep previous extent
     }
-    m_swapchainExtent.width  = std::max(m_swapchainExtent.width, 1u);
+    m_swapchainExtent.width = std::max(m_swapchainExtent.width, 1u);
     m_swapchainExtent.height = std::max(m_swapchainExtent.height, 1u);
 
     VkSwapchainCreateInfoKHR info{};
-    info.sType            = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
-    info.surface          = m_surface;
-    info.minImageCount    = m_swapchainImageCount;
-    info.imageFormat      = m_swapchainFormat;
-    info.imageColorSpace  = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-    info.imageExtent      = m_swapchainExtent;
+    info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    info.surface = m_surface;
+    info.minImageCount = m_swapchainImageCount;
+    info.imageFormat = m_swapchainFormat;
+    info.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    info.imageExtent = m_swapchainExtent;
     info.imageArrayLayers = 1;
-    info.imageUsage       = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.queueFamilyIndexCount = 1;
-    info.pQueueFamilyIndices   = &m_gfxQueueFamily;
-    info.preTransform     = caps.currentTransform;
-    info.compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    info.presentMode      = VK_PRESENT_MODE_FIFO_KHR;
-    info.clipped          = VK_TRUE;
-    info.oldSwapchain     = oldSwapchain;
+    info.pQueueFamilyIndices = &m_gfxQueueFamily;
+    info.preTransform = caps.currentTransform;
+    info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    info.clipped = VK_TRUE;
+    info.oldSwapchain = oldSwapchain;
 
     vkCreateSwapchainKHR(m_device, &info, nullptr, &m_swapchain);
     vkDestroySwapchainKHR(m_device, oldSwapchain, nullptr);
@@ -559,23 +575,24 @@ void VulkanContext::recreateSwapchain(const Window& /*window*/) {
     // Re-acquire images
     vkGetSwapchainImagesKHR(m_device, m_swapchain, &m_swapchainImageCount, nullptr);
     m_swapchainImages.resize(m_swapchainImageCount);
-    vkGetSwapchainImagesKHR(m_device, m_swapchain, &m_swapchainImageCount, m_swapchainImages.data());
+    vkGetSwapchainImagesKHR(m_device, m_swapchain, &m_swapchainImageCount,
+                            m_swapchainImages.data());
 
     // Re-create views
     m_swapchainViews.resize(m_swapchainImageCount);
     for (u32 i = 0; i < m_swapchainImageCount; ++i) {
         VkImageViewCreateInfo viewInfo{};
-        viewInfo.sType      = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        viewInfo.image      = m_swapchainImages[i];
-        viewInfo.viewType   = VK_IMAGE_VIEW_TYPE_2D;
-        viewInfo.format     = m_swapchainFormat;
+        viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        viewInfo.image = m_swapchainImages[i];
+        viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        viewInfo.format = m_swapchainFormat;
         viewInfo.components = {VK_COMPONENT_SWIZZLE_IDENTITY};
         viewInfo.subresourceRange = {
-            .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-            .baseMipLevel   = 0,
-            .levelCount     = 1,
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .baseMipLevel = 0,
+            .levelCount = 1,
             .baseArrayLayer = 0,
-            .layerCount     = 1,
+            .layerCount = 1,
         };
         VK_CHECK(vkCreateImageView(m_device, &viewInfo, nullptr, &m_swapchainViews[i]));
     }
@@ -593,7 +610,7 @@ Result<void> VulkanContext::createSyncObjects() {
     VkSemaphoreCreateInfo semInfo{};
     semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
 
-    for (auto& frame : m_frames) {
+    for (auto &frame : m_frames) {
         VK_CHECK(vkCreateFence(m_device, &fenceInfo, nullptr, &frame.fence));
         VK_CHECK(vkCreateSemaphore(m_device, &semInfo, nullptr, &frame.imageAvailable));
         VK_CHECK(vkCreateSemaphore(m_device, &semInfo, nullptr, &frame.renderFinished));
@@ -609,13 +626,13 @@ Result<void> VulkanContext::createCommandPool() {
     poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     poolInfo.queueFamilyIndex = m_gfxQueueFamily;
 
-    for (auto& frame : m_frames) {
+    for (auto &frame : m_frames) {
         VK_CHECK(vkCreateCommandPool(m_device, &poolInfo, nullptr, &frame.commandPool));
 
         VkCommandBufferAllocateInfo allocInfo{};
-        allocInfo.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        allocInfo.commandPool        = frame.commandPool;
-        allocInfo.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        allocInfo.commandPool = frame.commandPool;
+        allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         allocInfo.commandBufferCount = 1;
 
         VK_CHECK(vkAllocateCommandBuffers(m_device, &allocInfo, &frame.commandBuffer));

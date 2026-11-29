@@ -1,14 +1,14 @@
 // ara-engine: application implementation (Phase 1: clear screen via compute)
 
 #include "app/Application.h"
-#include "platform/Window.h"
-#include "platform/Timer.h"
-#include "gpu/VulkanContext.h"
+#include "core/Log.h"
 #include "gpu/DescriptorManager.h"
 #include "gpu/Texture.h"
-#include "slang/SlangCompiler.h"
+#include "gpu/VulkanContext.h"
+#include "platform/Timer.h"
+#include "platform/Window.h"
 #include "slang/ShaderRegistry.h"
-#include "core/Log.h"
+#include "slang/SlangCompiler.h"
 
 #include <cmath>
 #include <cstring>
@@ -18,18 +18,26 @@
 
 Application::Application() = default;
 
-Application::~Application() {
-    shutdown();
-}
+Application::~Application() { shutdown(); }
 
 Result<void> Application::init() {
     LOG_INFO("=== Ara Engine Phase 1: Clear Screen ===");
 
-    auto r = initWindow();  if (!r) return r;
-    r = initVulkan();       if (!r) return r;
-    r = initSlang();        if (!r) return r;
-    r = initOutputImage();  if (!r) return r;
-    r = initPipeline();     if (!r) return r;
+    auto r = initWindow();
+    if (!r)
+        return r;
+    r = initVulkan();
+    if (!r)
+        return r;
+    r = initSlang();
+    if (!r)
+        return r;
+    r = initOutputImage();
+    if (!r)
+        return r;
+    r = initPipeline();
+    if (!r)
+        return r;
 
     LOG_INFO("Application initialized successfully");
     return {};
@@ -39,11 +47,13 @@ void Application::shutdown() {
     if (m_vulkan && m_vulkan->device()) {
         vkDeviceWaitIdle(m_vulkan->device());
 
-        if (m_computePipeline) vkDestroyPipeline(m_vulkan->device(), m_computePipeline, nullptr);
-        if (m_computeLayout)   vkDestroyPipelineLayout(m_vulkan->device(), m_computeLayout, nullptr);
+        if (m_computePipeline)
+            vkDestroyPipeline(m_vulkan->device(), m_computePipeline, nullptr);
+        if (m_computeLayout)
+            vkDestroyPipelineLayout(m_vulkan->device(), m_computeLayout, nullptr);
     }
     m_computePipeline = VK_NULL_HANDLE;
-    m_computeLayout   = VK_NULL_HANDLE;
+    m_computeLayout = VK_NULL_HANDLE;
     m_outputImage.reset();
     m_registry.reset();
     m_slang.reset();
@@ -76,11 +86,8 @@ Result<void> Application::initOutputImage() {
     m_outputImage = std::make_unique<Texture>();
     auto extent = m_vulkan->swapchainExtent();
     return m_outputImage->create(
-        m_vulkan->vmaAllocator(),
-        extent.width, extent.height,
-        VK_FORMAT_R16G16B16A16_SFLOAT,
-        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-        "Output Storage Image");
+        m_vulkan->vmaAllocator(), extent.width, extent.height, VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, "Output Storage Image");
 }
 
 Result<void> Application::initPipeline() {
@@ -104,21 +111,22 @@ Result<void> Application::initPipeline() {
     // Push constant range: float4 clearColor
     VkPushConstantRange pushRange{};
     pushRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    pushRange.offset     = 0;
-    pushRange.size       = 4 * sizeof(float);
+    pushRange.offset = 0;
+    pushRange.size = 4 * sizeof(float);
 
     // Pipeline layout: 1 descriptor set + push constants
     VkPipelineLayoutCreateInfo layoutInfo{};
-    layoutInfo.sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layoutInfo.setLayoutCount         = 1;
-    layoutInfo.pSetLayouts            = &descLayout;
+    layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    layoutInfo.setLayoutCount = 1;
+    layoutInfo.pSetLayouts = &descLayout;
     layoutInfo.pushConstantRangeCount = 1;
-    layoutInfo.pPushConstantRanges    = &pushRange;
+    layoutInfo.pPushConstantRanges = &pushRange;
     VK_CHECK(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &m_computeLayout));
 
     // Create compute pipeline
     auto pipeResult = m_slang->createComputePipeline(device, spv, m_computeLayout);
-    if (!pipeResult) return std::unexpected(pipeResult.error());
+    if (!pipeResult)
+        return std::unexpected(pipeResult.error());
     m_computePipeline = *pipeResult;
 
     // Allocate + write descriptor set (points at output image)
@@ -151,8 +159,8 @@ void Application::run() {
                 LOG_ERROR("Failed to recreate output image: %s", errorString(imgResult.error()));
                 break;
             }
-            m_descriptorSet = m_descriptors->allocateSet(
-                m_descriptors->createComputeLayout(), m_outputImage->imageView());
+            m_descriptorSet = m_descriptors->allocateSet(m_descriptors->createComputeLayout(),
+                                                         m_outputImage->imageView());
         }
         prevFbW = fbWidth;
         prevFbH = fbHeight;
@@ -174,14 +182,11 @@ void Application::run() {
         ++m_frameCount;
     }
 
-    LOG_INFO("Ran %u frames in %.2fs (avg %.2f ms/frame)",
-        m_frameCount, m_time,
-        m_time * 1000.0 / static_cast<f64>(std::max(m_frameCount, 1u)));
+    LOG_INFO("Ran %u frames in %.2fs (avg %.2f ms/frame)", m_frameCount, m_time,
+             m_time * 1000.0 / static_cast<f64>(std::max(m_frameCount, 1u)));
 }
 
-void Application::updateFrame(f64 dt) {
-    m_time += dt;
-}
+void Application::updateFrame(f64 dt) { m_time += dt; }
 
 // ── Frame recording ───────────────────────────────────────────────────
 
@@ -190,13 +195,13 @@ void Application::recordFrame(VkCommandBuffer cmd, u32 swapchainImageIndex) {
     VkImage scImage = m_vulkan->swapchainImage(swapchainImageIndex);
 
     // ── 1. Transition output: UNDEFINED → GENERAL (for compute write) ─
-    transitionLayout(cmd, m_outputImage->image(),
-        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    transitionLayout(cmd, m_outputImage->image(), VK_IMAGE_LAYOUT_UNDEFINED,
+                     VK_IMAGE_LAYOUT_GENERAL);
 
     // ── 2. Dispatch compute shader ──────────────────────────────────
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_computePipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-        m_computeLayout, 0, 1, &m_descriptorSet, 0, nullptr);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_computeLayout, 0, 1,
+                            &m_descriptorSet, 0, nullptr);
 
     // Animated clear color
     float t = static_cast<float>(m_time);
@@ -206,97 +211,79 @@ void Application::recordFrame(VkCommandBuffer cmd, u32 swapchainImageIndex) {
         0.6f + 0.4f * std::sin(t * 0.9f + 2.0f),
         1.0f,
     };
-    vkCmdPushConstants(cmd, m_computeLayout,
-        VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(clearColor), clearColor);
+    vkCmdPushConstants(cmd, m_computeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(clearColor),
+                       clearColor);
 
-    u32 groupsX = (extent.width  + 15) / 16;
+    u32 groupsX = (extent.width + 15) / 16;
     u32 groupsY = (extent.height + 15) / 16;
     vkCmdDispatch(cmd, groupsX, groupsY, 1);
 
     // ── 3. Barrier: ensure compute writes are visible to blit ───────
     VkImageMemoryBarrier barrierOut{};
-    barrierOut.sType         = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrierOut.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     barrierOut.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     barrierOut.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    barrierOut.oldLayout     = VK_IMAGE_LAYOUT_GENERAL;
-    barrierOut.newLayout     = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    barrierOut.image         = m_outputImage->image();
-    barrierOut.subresourceRange = {
-        VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    barrierOut.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrierOut.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barrierOut.image = m_outputImage->image();
+    barrierOut.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
-    vkCmdPipelineBarrier(cmd,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        VK_PIPELINE_STAGE_TRANSFER_BIT,
-        0,
-        0, nullptr,
-        0, nullptr,
-        1, &barrierOut);
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &barrierOut);
 
     // ── 4. Transition swapchain: UNDEFINED → TRANSFER_DST ───────────
-    transitionLayout(cmd, scImage,
-        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    transitionLayout(cmd, scImage, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
     // ── 5. Blit output → swapchain ──────────────────────────────────
     VkImageBlit blit{};
     blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.srcOffsets[0]  = {0, 0, 0};
-    blit.srcOffsets[1]  = {static_cast<i32>(extent.width), static_cast<i32>(extent.height), 1};
+    blit.srcOffsets[0] = {0, 0, 0};
+    blit.srcOffsets[1] = {static_cast<i32>(extent.width), static_cast<i32>(extent.height), 1};
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.dstOffsets[0]  = {0, 0, 0};
-    blit.dstOffsets[1]  = {static_cast<i32>(extent.width), static_cast<i32>(extent.height), 1};
+    blit.dstOffsets[0] = {0, 0, 0};
+    blit.dstOffsets[1] = {static_cast<i32>(extent.width), static_cast<i32>(extent.height), 1};
 
-    vkCmdBlitImage(cmd,
-        m_outputImage->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        scImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        1, &blit, VK_FILTER_NEAREST);
+    vkCmdBlitImage(cmd, m_outputImage->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scImage,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
 
     // ── 6. Transition swapchain: TRANSFER_DST → PRESENT_SRC ─────────
-    transitionLayout(cmd, scImage,
-        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    transitionLayout(cmd, scImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 }
 
 // ── Image layout transition helper ────────────────────────────────────
 
-void Application::transitionLayout(
-    VkCommandBuffer cmd,
-    VkImage image,
-    VkImageLayout oldLayout,
-    VkImageLayout newLayout)
-{
+void Application::transitionLayout(VkCommandBuffer cmd, VkImage image, VkImageLayout oldLayout,
+                                   VkImageLayout newLayout) {
     VkImageMemoryBarrier barrier{};
-    barrier.sType         = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    barrier.oldLayout     = oldLayout;
-    barrier.newLayout     = newLayout;
-    barrier.image         = image;
-    barrier.subresourceRange = {
-        VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.oldLayout = oldLayout;
+    barrier.newLayout = newLayout;
+    barrier.image = image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
     // Determine access masks and pipeline stages from layouts
     VkPipelineStageFlags srcStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
 
-    if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
-        newLayout == VK_IMAGE_LAYOUT_GENERAL) {
+    if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED && newLayout == VK_IMAGE_LAYOUT_GENERAL) {
         barrier.srcAccessMask = 0;
         barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         srcStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
         dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    }
-    else if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
-             newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+    } else if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+               newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
         barrier.srcAccessMask = 0;
         barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         srcStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
         dstStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-    }
-    else if (oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
-             newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+    } else if (oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+               newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask = 0;
         srcStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
         dstStage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
     }
 
-    vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0,
-        0, nullptr, 0, nullptr, 1, &barrier);
+    vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
 }
