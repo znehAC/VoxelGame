@@ -24,6 +24,11 @@ enum class ErrorCode : u32 {
     // General
     InvalidArgument,
     WindowCreationFailed,
+    // A world coordinate outside [-(1<<40), 1<<40) reached the edit layer, or a
+    // journal block failed its sequence/format check.
+    OutOfRange,
+    // The page pool could not satisfy an allocation.
+    OutOfMemory,
     // A SIGTERM/SIGINT landed while a blocking wait was in progress: the caller
     // must leave the loop and shut down normally (this is not a failure).
     QuitRequested,

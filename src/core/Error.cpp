@@ -24,6 +24,10 @@ const char *errorString(ErrorCode code) {
         return "Invalid argument";
     case ErrorCode::WindowCreationFailed:
         return "Window creation failed";
+    case ErrorCode::OutOfRange:
+        return "Coordinate out of range";
+    case ErrorCode::OutOfMemory:
+        return "Out of page pool memory";
     case ErrorCode::ReadbackFailed:
         return "GPU readback failed";
     case ErrorCode::CaptureFailed:

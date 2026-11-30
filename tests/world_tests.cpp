@@ -5,6 +5,8 @@
 // the GPU layout depends on (word packing, occupancy, eviction, deferred reveal).
 
 #include "world/BrickMap.h"
+#include "world/Edits.h"
+#include "world/Journal.h"
 #include "world/Morton.h"
 #include "world/Raycast.h"
 #include "world/Terrain.h"
@@ -35,6 +37,37 @@ void check(bool condition, const char *expression, const char *file, int line) {
 
 using ara::BrickMap;
 using ara::PackedVoxel;
+
+// In-memory journal sink: keeps the encoded blocks and the records, so a test
+// can decode the format and replay the live world.
+class MemorySink final : public ara::JournalSink {
+  public:
+    Result<void> append(std::span<const ara::JournalRecord> records) override {
+        const auto encoded = ara::encodeJournalBatch(records);
+        if (!encoded) {
+            return std::unexpected(encoded.error());
+        }
+        bytes.insert(bytes.end(), encoded->begin(), encoded->end());
+        allRecords.insert(allRecords.end(), records.begin(), records.end());
+        return {};
+    }
+    Result<void> sync() override {
+        ++syncs;
+        return {};
+    }
+
+    std::vector<u8> bytes;
+    std::vector<ara::JournalRecord> allRecords;
+    int syncs{0};
+};
+
+class FailingSink final : public ara::JournalSink {
+  public:
+    Result<void> append(std::span<const ara::JournalRecord>) override {
+        return std::unexpected(ErrorCode::InvalidArgument);
+    }
+    Result<void> sync() override { return {}; }
+};
 
 // 1. Positive coordinates: row-major x, then y, then z.
 void topGridIndexPositive() {
@@ -581,6 +614,137 @@ void worldHashOneVoxel() {
     CHECK(ara::terrainHash(map) != before);
 }
 
+// 31. A journal block round-trips through the binary format.
+void journalRoundtrip() {
+    const std::array<ara::JournalRecord, 2> input{
+        ara::JournalRecord{1, -2, 3, 4, 7}, ara::JournalRecord{-5, 6, -7, 0, 7}};
+    const auto encoded = ara::encodeJournalBatch(input);
+    CHECK(encoded.has_value());
+    if (!encoded) {
+        return;
+    }
+    CHECK(encoded->size() ==
+          ara::kJournalHeaderBytes + input.size() * ara::kJournalRecordBytes);
+    CHECK(encoded->size() >= 4 &&
+          (*encoded)[0] == 0x41 && (*encoded)[1] == 0x52 && (*encoded)[2] == 0x41 &&
+          (*encoded)[3] == 0x31); // "ARA1"
+    const auto decoded = ara::decodeJournalBatch(*encoded);
+    CHECK(decoded.has_value());
+    if (!decoded || decoded->size() != input.size()) {
+        return;
+    }
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        CHECK((*decoded)[i].x == input[i].x);
+        CHECK((*decoded)[i].y == input[i].y);
+        CHECK((*decoded)[i].z == input[i].z);
+        CHECK((*decoded)[i].voxel == input[i].voxel);
+        CHECK((*decoded)[i].seq == input[i].seq);
+    }
+    // A flipped payload byte fails the CRC check.
+    std::vector<u8> corrupted = *encoded;
+    corrupted.back() ^= 0xFFu;
+    CHECK(!ara::decodeJournalBatch(corrupted).has_value());
+    // A truncated block is rejected too.
+    CHECK(!ara::decodeJournalBatch(std::span<const u8>(corrupted).first(corrupted.size() - 1))
+               .has_value());
+}
+
+// 32. A failing sink aborts the apply with no mutation at all.
+void journalSinkFailureAborts() {
+    BrickMap map(4096);
+    ara::generateTerrain(map, {1, 3});
+    const u64 before = ara::terrainHash(map);
+    FailingSink sink;
+    ara::Edits edits(map, &sink);
+    const std::array<ara::VoxelEdit, 1> batch{ara::VoxelEdit{0, 1, 0, 7}};
+    CHECK(!edits.apply(batch, ara::EditOrigin::Edit).has_value());
+    CHECK(ara::terrainHash(map) == before);
+    CHECK(map.voxelAt(IVec3{0, 1, 0}).id() != 7);
+    CHECK(edits.dirtyPages().empty());
+}
+
+// 33. The batch is validated before the store is touched.
+void editsRejectOutOfRange() {
+    BrickMap map(4096);
+    ara::generateTerrain(map, {1, 3});
+    const u64 before = ara::terrainHash(map);
+    MemorySink sink;
+    ara::Edits edits(map, &sink);
+    const std::array<ara::VoxelEdit, 1> batch{ara::VoxelEdit{ara::kMaxWorldCoord, 0, 0, 1}};
+    CHECK(!edits.apply(batch, ara::EditOrigin::Edit).has_value());
+    CHECK(ara::terrainHash(map) == before);
+    CHECK(sink.allRecords.empty());
+    CHECK(edits.dirtyPages().empty());
+}
+
+// 34. Replaying the journal over the seed rebuilds the live world.
+void replayMatchesLive() {
+    BrickMap live(4096);
+    ara::generateTerrain(live, {7, 3});
+    MemorySink sink;
+    ara::Edits edits(live, &sink);
+    const std::array<ara::VoxelEdit, 3> batch{ara::VoxelEdit{1, 30, 1, 5},
+                                              ara::VoxelEdit{2, 41, 2, 5},
+                                              ara::VoxelEdit{0, 1, 0, 0}};
+    const auto applied = edits.apply(batch, ara::EditOrigin::Edit);
+    CHECK(applied.has_value());
+    CHECK(edits.dirtyPages().size() == 2);
+    CHECK(sink.syncs == 1);
+
+    const auto decoded = ara::decodeJournalBatch(sink.bytes);
+    CHECK(decoded.has_value());
+    if (!decoded) {
+        return;
+    }
+    BrickMap replayed(4096);
+    CHECK(ara::replayJournal(replayed, 7, 3, *decoded).has_value());
+    CHECK(ara::terrainHash(replayed) == ara::terrainHash(live));
+
+    const std::array<IVec3, 10> samples{IVec3{1, 30, 1}, IVec3{2, 41, 2}, IVec3{0, 1, 0},
+                                        IVec3{-3, 2, 4}, IVec3{5, 10, -2}, IVec3{-8, 0, -8},
+                                        IVec3{0, 25, 0}, IVec3{3, 3, 3},   IVec3{-1, 1, -1},
+                                        IVec3{6, 20, 6}};
+    for (const IVec3 &sample : samples) {
+        CHECK(replayed.voxelAt(sample).packed == live.voxelAt(sample).packed);
+    }
+}
+
+// 35. Replay fails closed when the block sequence is out of order.
+void replayRejectsOrder() {
+    BrickMap live(4096);
+    ara::generateTerrain(live, {7, 3});
+    MemorySink sink;
+    ara::Edits edits(live, &sink);
+    const std::array<ara::VoxelEdit, 1> first{ara::VoxelEdit{0, 1, 0, 5}};
+    const std::array<ara::VoxelEdit, 1> second{ara::VoxelEdit{1, 1, 0, 5}};
+    CHECK(edits.apply(first, ara::EditOrigin::Edit).has_value());
+    CHECK(edits.apply(second, ara::EditOrigin::Edit).has_value());
+    CHECK(sink.allRecords.size() == 2);
+
+    std::vector<ara::JournalRecord> swapped = sink.allRecords;
+    std::swap(swapped[0], swapped[1]);
+    BrickMap replayed(4096);
+    CHECK(!ara::replayJournal(replayed, 7, 3, swapped).has_value());
+}
+
+// 36. Edit order matters: two writes to the same voxel hash by their final value.
+void worldHashOrderMatters() {
+    const auto build = [](bool stoneFirst) {
+        BrickMap map(4096);
+        ara::generateTerrain(map, {1, 3});
+        MemorySink sink;
+        ara::Edits edits(map, &sink);
+        std::array<ara::VoxelEdit, 2> batch{ara::VoxelEdit{0, 1, 0, 5},
+                                           ara::VoxelEdit{0, 1, 0, 0}};
+        if (!stoneFirst) {
+            std::swap(batch[0], batch[1]);
+        }
+        CHECK(edits.apply(batch, ara::EditOrigin::Edit).has_value());
+        return ara::terrainHash(map);
+    };
+    CHECK(build(true) != build(false));
+}
+
 struct TestCase {
     const char *name;
     void (*run)();
@@ -619,6 +783,12 @@ constexpr TestCase kTests[] = {
     {"page-hash-slot-independent", pageHashSlotIndependent},
     {"world-hash-capacity-independent", worldHashCapacityIndependent},
     {"world-hash-one-voxel", worldHashOneVoxel},
+    {"journal-roundtrip", journalRoundtrip},
+    {"journal-sink-failure-aborts", journalSinkFailureAborts},
+    {"edits-reject-out-of-range", editsRejectOutOfRange},
+    {"replay-matches-live", replayMatchesLive},
+    {"replay-rejects-order", replayRejectsOrder},
+    {"world-hash-order-matters", worldHashOrderMatters},
 };
 
 } // namespace

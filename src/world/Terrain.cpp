@@ -2,6 +2,8 @@
 
 #include "world/Terrain.h"
 
+#include "world/Edits.h"
+
 #include <algorithm>
 #include <cstddef>
 
@@ -57,6 +59,7 @@ u16 materialAtDepth(i32 depth) {
 
 TerrainBounds generateTerrain(BrickMap &map, TerrainParams params) {
     const i32 radius = std::max(params.radiusBricks, 0);
+    Edits edits(map, nullptr); // generation is never journaled (D9)
 
     // Accumulated over the bricks actually published, so the AABB never claims a
     // brick that a full pool or a ring collision kept out.
@@ -93,6 +96,8 @@ TerrainBounds generateTerrain(BrickMap &map, TerrainParams params) {
                     // is a 128-wide ring: opposite edges of a large radius alias).
                     continue;
                 }
+                std::vector<VoxelEdit> voxels;
+                voxels.reserve(kBrickVolume);
                 for (i32 lz = 0; lz < kBrickSize; ++lz) {
                     for (i32 lx = 0; lx < kBrickSize; ++lx) {
                         const i32 height = heights[lz][lx];
@@ -103,14 +108,17 @@ TerrainBounds generateTerrain(BrickMap &map, TerrainParams params) {
                             }
                             PackedVoxel voxel;
                             voxel.setId(materialAtDepth(height - 1 - worldY));
-                            map.setVoxel(IVec3{bx * kBrickSize + lx, worldY, bz * kBrickSize + lz},
-                                         voxel);
+                            voxels.push_back(VoxelEdit{bx * kBrickSize + lx, worldY,
+                                                       bz * kBrickSize + lz, voxel.packed});
                         }
                     }
                 }
-                // Publish this brick before starting the next one: the pending
-                // list stays one entry long, and no reader ever sees half a brick.
-                map.revealPending();
+                // One batch per brick, same content; apply() publishes the brick
+                // before the next one starts, so no reader ever sees half a brick.
+                if (!edits.apply(voxels, EditOrigin::Generation)) {
+                    map.release(brickCoord);
+                    continue;
+                }
 
                 boundsMin = IVec3{std::min(boundsMin.x, bx), std::min(boundsMin.y, by),
                                   std::min(boundsMin.z, bz)};

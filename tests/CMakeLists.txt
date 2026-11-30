@@ -41,6 +41,12 @@ set(ara_world_cases
     page-hash-slot-independent
     world-hash-capacity-independent
     world-hash-one-voxel
+    journal-roundtrip
+    journal-sink-failure-aborts
+    edits-reject-out-of-range
+    replay-matches-live
+    replay-rejects-order
+    world-hash-order-matters
 )
 foreach(case IN LISTS ara_world_cases)
     add_test(NAME "ara-world.${case}" COMMAND ara-world-tests "${case}")

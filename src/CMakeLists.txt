@@ -21,6 +21,8 @@ target_link_libraries(ara-core PRIVATE
 # ── World library (brick map, voxel format — CPU only) ─────────────────
 add_library(ara-world STATIC
     world/BrickMap.cpp
+    world/Edits.cpp
+    world/Journal.cpp
     world/Raycast.cpp
     world/Terrain.cpp
 )
