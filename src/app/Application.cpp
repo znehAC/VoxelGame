@@ -264,6 +264,10 @@ Result<void> Application::runWindowed() {
         if (m_frameCount == 0) {
             LOG_WARN("Nothing to capture: the run produced no frame");
         } else {
+            if (m_config.captureFrameSet && m_frameCount - 1 < m_config.captureFrame) {
+                LOG_WARN("Run ended before frame %llu; capturing the last frame rendered",
+                         static_cast<unsigned long long>(m_config.captureFrame));
+            }
             auto captureResult = captureOutputImage();
             if (!captureResult) {
                 return captureResult;

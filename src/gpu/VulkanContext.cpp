@@ -282,8 +282,17 @@ Result<void> VulkanContext::beginFrame(u32 &imageIndex) {
             }
             continue;
         }
-        ARA_ASSERT(result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR,
-                   "Failed to acquire swapchain image");
+        // Surface lost, device lost and friends are real failures, not asserts:
+        // in release ARA_ASSERT is a no-op and the caller would blit into an
+        // image it never acquired.
+        if (result == VK_ERROR_DEVICE_LOST) {
+            LOG_ERROR("Device lost while acquiring a swapchain image");
+            return std::unexpected(ErrorCode::DeviceLost);
+        }
+        if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+            LOG_ERROR("Failed to acquire a swapchain image: VkResult %d", static_cast<int>(result));
+            return std::unexpected(ErrorCode::SwapchainCreationFailed);
+        }
 
         if (result == VK_SUBOPTIMAL_KHR) {
             m_swapchainStale = true; // still usable this frame, rebuild after present
