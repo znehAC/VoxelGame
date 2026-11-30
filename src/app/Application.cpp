@@ -23,13 +23,26 @@ Application::Application() = default;
 
 Application::~Application() { shutdown(); }
 
+namespace {
+const char *modeName(RunMode mode) {
+    switch (mode) {
+    case RunMode::Windowed:
+        return "windowed";
+    case RunMode::Headless:
+        return "headless";
+    case RunMode::Mcp:
+        return "mcp";
+    }
+    return "unknown";
+}
+} // namespace
+
 Result<void> Application::init(const ApplicationConfig &config) {
     m_config = config;
 
-    LOG_INFO("=== Ara Engine Phase 1: Clear Screen (%s) ===",
-             m_config.headless ? "headless" : "windowed");
+    LOG_INFO("=== Ara Engine Phase 1: Clear Screen (%s) ===", modeName(m_config.mode));
 
-    if (!m_config.headless) {
+    if (!m_config.headless()) {
         auto r = initWindow();
         if (!r)
             return r;
@@ -47,11 +60,12 @@ Result<void> Application::init(const ApplicationConfig &config) {
     if (!r)
         return r;
 
-    if (!m_config.headless) {
+    if (!m_config.headless()) {
         // Baseline for the resize check: the first frame must not look like a resize.
         m_window->framebufferSize(m_lastFramebufferWidth, m_lastFramebufferHeight);
     }
 
+    m_wallStart = std::chrono::steady_clock::now();
     LOG_INFO("Application initialized successfully");
     return {};
 }
@@ -99,7 +113,7 @@ Result<void> Application::initWindow() {
 Result<void> Application::initVulkan() {
     m_vulkan = std::make_unique<VulkanContext>();
     // A headless run passes no window: no surface, no swapchain, no GLFW.
-    const Window *window = m_config.headless ? nullptr : m_window.get();
+    const Window *window = m_config.headless() ? nullptr : m_window.get();
     return m_vulkan->init(window, m_config.enableValidation);
 }
 
@@ -115,7 +129,7 @@ Result<void> Application::initOutputImage() {
     // Headless: the requested frame size, since there is no swapchain at all.
     u32 width = m_config.width;
     u32 height = m_config.height;
-    if (!m_config.headless) {
+    if (!m_config.headless()) {
         const VkExtent2D extent = m_vulkan->swapchainExtent();
         width = extent.width;
         height = extent.height;
@@ -175,10 +189,15 @@ Result<void> Application::initPipeline() {
 // ── Main loop ─────────────────────────────────────────────────────────
 
 Result<void> Application::run() {
-    if (m_config.headless) {
+    switch (m_config.mode) {
+    case RunMode::Windowed:
+        return runWindowed();
+    case RunMode::Headless:
         return runHeadless();
+    case RunMode::Mcp:
+        return runMcp();
     }
-    return runWindowed();
+    return std::unexpected(ErrorCode::InvalidArgument);
 }
 
 Result<void> Application::runWindowed() {
@@ -249,15 +268,16 @@ Result<void> Application::runWindowed() {
 
         if (!m_config.capturePath.empty() && m_config.captureFrameSet &&
             m_frameCount - 1 == m_config.captureFrame) {
-            auto captureResult = captureOutputImage();
+            auto captureResult = captureOutputImage(m_config.capturePath);
             if (!captureResult) {
                 return captureResult;
             }
         }
     }
 
-    LOG_INFO("Ran %u frames in %.2fs (avg %.2f ms/frame)", m_frameCount, m_time,
-             m_time * 1000.0 / static_cast<f64>(std::max(m_frameCount, 1u)));
+    LOG_INFO("Ran %llu frames in %.2fs (avg %.2f ms/frame)",
+             static_cast<unsigned long long>(m_frameCount), m_time,
+             m_time * 1000.0 / static_cast<f64>(std::max<u64>(m_frameCount, 1)));
 
     // --capture without --capture-frame: the frame the loop stopped on.
     if (!m_config.capturePath.empty() && !m_captureDone) {
@@ -268,7 +288,7 @@ Result<void> Application::runWindowed() {
                 LOG_WARN("Run ended before frame %llu; capturing the last frame rendered",
                          static_cast<unsigned long long>(m_config.captureFrame));
             }
-            auto captureResult = captureOutputImage();
+            auto captureResult = captureOutputImage(m_config.capturePath);
             if (!captureResult) {
                 return captureResult;
             }
@@ -283,9 +303,6 @@ Result<void> Application::runHeadless() {
         return std::unexpected(ErrorCode::InvalidArgument);
     }
 
-    // Fixed timestep: a headless run must be reproducible, otherwise the capture
-    // of frame N would differ between runs (the clear colour animates with time).
-    constexpr f64 kHeadlessDelta = 1.0 / 60.0;
     const u64 captureAt = m_config.captureFrameSet ? m_config.captureFrame : (m_config.frames - 1);
 
     LOG_INFO("Headless run: %llu frames at %ux%u", static_cast<unsigned long long>(m_config.frames),
@@ -296,31 +313,23 @@ Result<void> Application::runHeadless() {
             break;
         }
 
-        updateFrame(kHeadlessDelta);
-
-        auto begun = m_vulkan->beginOffscreenFrame();
-        if (!begun) {
-            return begun;
-        }
-        recordCompute(m_vulkan->currentCommandBuffer());
-        auto ended = m_vulkan->endOffscreenFrame();
-        if (!ended) {
-            return ended;
-        }
-
         const u64 frameIndex = m_frameCount;
-        ++m_frameCount;
+        auto stepped = stepOffscreenFrame();
+        if (!stepped) {
+            return stepped;
+        }
 
         if (!m_config.capturePath.empty() && frameIndex == captureAt) {
-            auto captureResult = captureOutputImage();
+            auto captureResult = captureOutputImage(m_config.capturePath);
             if (!captureResult) {
                 return captureResult;
             }
         }
     }
 
-    LOG_INFO("Ran %u frames in %.2fs of simulated time (avg %.2f ms/frame)", m_frameCount, m_time,
-             m_time * 1000.0 / static_cast<f64>(std::max(m_frameCount, 1u)));
+    LOG_INFO("Ran %llu frames in %.2fs of simulated time (avg %.2f ms/frame)",
+             static_cast<unsigned long long>(m_frameCount), m_time,
+             m_time * 1000.0 / static_cast<f64>(std::max<u64>(m_frameCount, 1)));
 
     // A quit signal can end the run before the frame that was asked for; the
     // capture then takes the frame the loop stopped on, as the windowed loop does.
@@ -330,12 +339,33 @@ Result<void> Application::runHeadless() {
         } else {
             LOG_WARN("Run ended before frame %llu; capturing the last frame rendered",
                      static_cast<unsigned long long>(captureAt));
-            auto captureResult = captureOutputImage();
+            auto captureResult = captureOutputImage(m_config.capturePath);
             if (!captureResult) {
                 return captureResult;
             }
         }
     }
+    return {};
+}
+
+Result<void> Application::stepOffscreenFrame() {
+    // Fixed timestep: a headless/MCP run must be reproducible, otherwise the
+    // capture of frame N would differ between runs (the clear colour animates
+    // with time).
+    constexpr f64 kHeadlessDelta = 1.0 / 60.0;
+
+    updateFrame(kHeadlessDelta);
+
+    auto begun = m_vulkan->beginOffscreenFrame();
+    if (!begun) {
+        return begun;
+    }
+    recordCompute(m_vulkan->currentCommandBuffer());
+    auto ended = m_vulkan->endOffscreenFrame();
+    if (!ended) {
+        return ended;
+    }
+    ++m_frameCount;
     return {};
 }
 
@@ -433,9 +463,9 @@ void Application::recordFrame(VkCommandBuffer cmd, u32 swapchainImageIndex) {
 
 // ── Frame capture ─────────────────────────────────────────────────────
 
-Result<void> Application::captureOutputImage() {
-    if (m_config.capturePath.empty() || m_captureDone) {
-        return {};
+Result<void> Application::captureOutputImage(const std::string &path) {
+    if (path.empty()) {
+        return std::unexpected(ErrorCode::InvalidArgument);
     }
 
     // The image was written by the frame that just ended: wait for its fence
@@ -461,14 +491,30 @@ Result<void> Application::captureOutputImage() {
         return std::unexpected(pixels.error());
     }
 
-    auto written = ara::writePngFromRGBA16F(m_config.capturePath.c_str(), pixels->data(),
-                                            extent.width, extent.height);
+    auto written =
+        ara::writePngFromRGBA16F(path.c_str(), pixels->data(), extent.width, extent.height);
     if (!written) {
         return written;
     }
 
     m_captureDone = true;
     return {};
+}
+
+// ── Read-only state ───────────────────────────────────────────────────
+
+f64 Application::wallTimeSeconds() const {
+    if (m_wallStart == std::chrono::steady_clock::time_point{}) {
+        return 0.0;
+    }
+    return std::chrono::duration<f64>(std::chrono::steady_clock::now() - m_wallStart).count();
+}
+
+VkExtent2D Application::outputExtent() const {
+    if (!m_outputImage) {
+        return {0, 0};
+    }
+    return m_outputImage->extent();
 }
 
 // ── Image layout transition helper ────────────────────────────────────

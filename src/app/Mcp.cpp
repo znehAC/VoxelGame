@@ -1,0 +1,509 @@
+// ara-engine: MCP control surface — JSON-RPC 2.0 over stdio, one message per line
+//
+// Protocol rules that matter for this file:
+//   * stdout carries JSON-RPC frames and nothing else (the log goes to stderr);
+//   * a malformed message gets an error response and the server keeps running;
+//   * tools are the same path the game takes (steps the real offscreen frame,
+//     captures through the same readback + PNG writer), never a debug side door.
+
+#include "app/Mcp.h"
+
+#include "app/Application.h"
+#include "app/Json.h"
+#include "core/Log.h"
+#include "core/Signals.h"
+
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <poll.h>
+#include <unistd.h>
+
+namespace {
+
+using ara::json::Value;
+
+// Newest first: initialize echoes the client's version when supported, and
+// falls back to the newest one otherwise.
+constexpr const char *kProtocolVersions[] = {"2025-06-18", "2025-03-26", "2024-11-05"};
+
+constexpr i64 kMaxFramesPerCall = 1'000'000;
+constexpr i64 kDefaultRunTimeoutMs = 10'000;
+constexpr i64 kMaxRunTimeoutMs = 3'600'000;
+
+std::string formatDouble(f64 value, int decimals) {
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), "%.*f", decimals, value);
+    return buffer;
+}
+
+Value makeNumber(u64 value) { return Value::makeNumber(std::to_string(value)); }
+Value makeNumber(i64 value) { return Value::makeNumber(std::to_string(value)); }
+
+std::string errorResponse(const Value *id, int code, const std::string &message) {
+    Value response = Value::makeObject();
+    response.object.emplace_back("jsonrpc", Value::makeString("2.0"));
+    response.object.emplace_back("id", id != nullptr ? *id : Value::makeNull());
+    Value error = Value::makeObject();
+    error.object.emplace_back("code", makeNumber(static_cast<i64>(code)));
+    error.object.emplace_back("message", Value::makeString(message));
+    response.object.emplace_back("error", std::move(error));
+    return ara::json::dump(response);
+}
+
+std::string successResponse(const Value &id, Value result) {
+    Value response = Value::makeObject();
+    response.object.emplace_back("jsonrpc", Value::makeString("2.0"));
+    response.object.emplace_back("id", id);
+    response.object.emplace_back("result", std::move(result));
+    return ara::json::dump(response);
+}
+
+// What every tools/call returns: one text content block with compact JSON.
+Value toolResult(bool isError, std::string text) {
+    Value content = Value::makeObject();
+    content.object.emplace_back("type", Value::makeString("text"));
+    content.object.emplace_back("text", Value::makeString(std::move(text)));
+
+    Value contentList = Value::makeArray();
+    contentList.array.push_back(std::move(content));
+
+    Value result = Value::makeObject();
+    result.object.emplace_back("content", std::move(contentList));
+    result.object.emplace_back("isError", Value::makeBool(isError));
+    return result;
+}
+
+std::string errorPayload(const std::string &message) {
+    Value payload = Value::makeObject();
+    payload.object.emplace_back("error", Value::makeString(message));
+    return ara::json::dump(payload);
+}
+
+Value toolSchema(const char *name, const char *description, Value properties, Value required) {
+    Value schema = Value::makeObject();
+    schema.object.emplace_back("type", Value::makeString("object"));
+    schema.object.emplace_back("properties", std::move(properties));
+    if (!required.array.empty()) {
+        schema.object.emplace_back("required", std::move(required));
+    }
+
+    Value tool = Value::makeObject();
+    tool.object.emplace_back("name", Value::makeString(name));
+    tool.object.emplace_back("description", Value::makeString(description));
+    tool.object.emplace_back("inputSchema", std::move(schema));
+    return tool;
+}
+
+Value requiredList(std::initializer_list<const char *> names) {
+    Value list = Value::makeArray();
+    for (const char *name : names) {
+        list.array.push_back(Value::makeString(name));
+    }
+    return list;
+}
+
+Value toolsList() {
+    Value tools = Value::makeArray();
+
+    Value empty = Value::makeObject();
+    tools.array.push_back(toolSchema("state.get",
+                                     "Frame counter, simulated and wall time, "
+                                     "fps, extent and capture state.",
+                                     empty, requiredList({})));
+
+    Value runProperties = Value::makeObject();
+    Value nProperty = Value::makeObject();
+    nProperty.object.emplace_back("type", Value::makeString("integer"));
+    nProperty.object.emplace_back("minimum", makeNumber(static_cast<i64>(1)));
+    nProperty.object.emplace_back("maximum", makeNumber(kMaxFramesPerCall));
+    runProperties.object.emplace_back("n", std::move(nProperty));
+    Value timeoutProperty = Value::makeObject();
+    timeoutProperty.object.emplace_back("type", Value::makeString("integer"));
+    timeoutProperty.object.emplace_back("minimum", makeNumber(static_cast<i64>(1)));
+    timeoutProperty.object.emplace_back("maximum", makeNumber(kMaxRunTimeoutMs));
+    timeoutProperty.object.emplace_back("default", makeNumber(kDefaultRunTimeoutMs));
+    runProperties.object.emplace_back("timeout_ms", std::move(timeoutProperty));
+    tools.array.push_back(toolSchema("run.frames", "Advance the headless loop by n frames.",
+                                     std::move(runProperties), requiredList({"n"})));
+
+    Value captureProperties = Value::makeObject();
+    Value pathProperty = Value::makeObject();
+    pathProperty.object.emplace_back("type", Value::makeString("string"));
+    captureProperties.object.emplace_back("path", std::move(pathProperty));
+    tools.array.push_back(toolSchema("capture", "Write the current output image as a PNG.",
+                                     std::move(captureProperties), requiredList({"path"})));
+
+    Value quitProperties = Value::makeObject();
+    tools.array.push_back(toolSchema("quit", "Shut the server down cleanly (same path as SIGTERM).",
+                                     std::move(quitProperties), requiredList({})));
+
+    Value result = Value::makeObject();
+    result.object.emplace_back("tools", std::move(tools));
+    return result;
+}
+
+class Session {
+  public:
+    explicit Session(Application &app) : m_app(app) {}
+
+    // One parsed JSON-RPC message → one response line (empty for notifications).
+    std::string handleMessage(const Value &message);
+
+    [[nodiscard]] bool quitRequested() const { return m_quit; }
+    [[nodiscard]] bool fatal() const { return m_fatal; }
+    [[nodiscard]] ErrorCode fatalCode() const { return m_fatalCode; }
+
+  private:
+    std::string handleRequest(const Value &id, const std::string &method, const Value *params);
+    std::string callTool(const Value &id, const Value *params);
+    std::string toolStateGet(const Value &id);
+    std::string toolRunFrames(const Value &id, const Value &arguments);
+    std::string toolCapture(const Value &id, const Value &arguments);
+    std::string toolQuit(const Value &id);
+    void markFatal(ErrorCode code) {
+        m_fatal = true;
+        m_fatalCode = code;
+    }
+
+    Application &m_app;
+    bool m_quit = false;
+    bool m_fatal = false;
+    ErrorCode m_fatalCode = ErrorCode::Success;
+};
+
+std::string Session::handleMessage(const Value &message) {
+    const Value *id = message.find("id");
+
+    const Value *version = message.find("jsonrpc");
+    if (!message.isObject() || version == nullptr || !version->isString() ||
+        version->text != "2.0") {
+        return errorResponse(id, -32600, "invalid JSON-RPC request");
+    }
+
+    const Value *methodValue = message.find("method");
+    if (methodValue == nullptr || !methodValue->isString()) {
+        return errorResponse(id, -32600, "invalid JSON-RPC request: missing method");
+    }
+
+    // No id: a notification (notifications/initialized and friends). It never
+    // gets a response, including the unknown ones.
+    if (id == nullptr) {
+        return {};
+    }
+
+    return handleRequest(*id, methodValue->text, message.find("params"));
+}
+
+std::string Session::handleRequest(const Value &id, const std::string &method,
+                                   const Value *params) {
+    if (method == "initialize") {
+        std::string protocolVersion = kProtocolVersions[0];
+        if (params != nullptr) {
+            if (const Value *requested = params->find("protocolVersion");
+                requested != nullptr && requested->isString()) {
+                for (const char *supported : kProtocolVersions) {
+                    if (requested->text == supported) {
+                        protocolVersion = supported;
+                        break;
+                    }
+                }
+            }
+        }
+
+        Value serverInfo = Value::makeObject();
+        serverInfo.object.emplace_back("name", Value::makeString("ara"));
+        serverInfo.object.emplace_back("version", Value::makeString("0.1.0"));
+
+        Value toolsCapability = Value::makeObject();
+        Value capabilities = Value::makeObject();
+        capabilities.object.emplace_back("tools", std::move(toolsCapability));
+
+        Value result = Value::makeObject();
+        result.object.emplace_back("protocolVersion", Value::makeString(protocolVersion));
+        result.object.emplace_back("capabilities", std::move(capabilities));
+        result.object.emplace_back("serverInfo", std::move(serverInfo));
+        return successResponse(id, std::move(result));
+    }
+
+    if (method == "ping") {
+        return successResponse(id, Value::makeObject());
+    }
+
+    if (method == "tools/list") {
+        return successResponse(id, toolsList());
+    }
+
+    if (method == "tools/call") {
+        return callTool(id, params);
+    }
+
+    return errorResponse(&id, -32601, "method not found: " + method);
+}
+
+std::string Session::callTool(const Value &id, const Value *params) {
+    if (params == nullptr || !params->isObject()) {
+        return errorResponse(&id, -32602, "tools/call expects an object with name/arguments");
+    }
+    const Value *name = params->find("name");
+    if (name == nullptr || !name->isString()) {
+        return errorResponse(&id, -32602, "tools/call needs a tool name");
+    }
+    const Value *arguments = params->find("arguments");
+    if (arguments != nullptr && !arguments->isObject()) {
+        return errorResponse(&id, -32602, "tool arguments must be an object");
+    }
+    const Value emptyArguments = Value::makeObject();
+    const Value &args = arguments != nullptr ? *arguments : emptyArguments;
+
+    if (name->text == "state.get") {
+        return toolStateGet(id);
+    }
+    if (name->text == "run.frames") {
+        return toolRunFrames(id, args);
+    }
+    if (name->text == "capture") {
+        return toolCapture(id, args);
+    }
+    if (name->text == "quit") {
+        return toolQuit(id);
+    }
+    return errorResponse(&id, -32602, "unknown tool '" + name->text + "'");
+}
+
+std::string Session::toolStateGet(const Value &id) {
+    const u64 frames = m_app.frameCount();
+    const f64 wall = m_app.wallTimeSeconds();
+    const f64 fps = wall > 0.0 ? static_cast<f64>(frames) / wall : 0.0;
+    const VkExtent2D extent = m_app.outputExtent();
+
+    Value size = Value::makeObject();
+    size.object.emplace_back("width", makeNumber(static_cast<u64>(extent.width)));
+    size.object.emplace_back("height", makeNumber(static_cast<u64>(extent.height)));
+
+    Value state = Value::makeObject();
+    state.object.emplace_back("frame", makeNumber(frames));
+    state.object.emplace_back("sim_time_s",
+                              Value::makeNumber(formatDouble(m_app.simulatedTime(), 6)));
+    state.object.emplace_back("wall_time_s", Value::makeNumber(formatDouble(wall, 6)));
+    state.object.emplace_back("fps", Value::makeNumber(formatDouble(fps, 3)));
+    state.object.emplace_back("mode", Value::makeString("mcp"));
+    state.object.emplace_back("headless", Value::makeBool(true));
+    state.object.emplace_back("validation", Value::makeBool(m_app.validationEnabled()));
+    state.object.emplace_back("extent", std::move(size));
+    state.object.emplace_back("capture_done", Value::makeBool(m_app.captureDone()));
+
+    return successResponse(id, toolResult(false, ara::json::dump(state)));
+}
+
+std::string Session::toolRunFrames(const Value &id, const Value &arguments) {
+    const Value *nValue = arguments.find("n");
+    i64 count = 0;
+    if (nValue == nullptr || !nValue->asInt(count)) {
+        return errorResponse(&id, -32602, "run.frames needs an integer n");
+    }
+    if (count < 1 || count > kMaxFramesPerCall) {
+        return errorResponse(&id, -32602, "run.frames n must be between 1 and 1000000");
+    }
+
+    i64 timeoutMs = kDefaultRunTimeoutMs;
+    if (const Value *timeoutValue = arguments.find("timeout_ms"); timeoutValue != nullptr) {
+        if (!timeoutValue->asInt(timeoutMs) || timeoutMs < 1 || timeoutMs > kMaxRunTimeoutMs) {
+            return errorResponse(&id, -32602,
+                                 "run.frames timeout_ms must be between 1 and 3600000");
+        }
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    u64 advanced = 0;
+    bool timedOut = false;
+
+    while (advanced < static_cast<u64>(count)) {
+        // The quit flag and the deadline are checked between frames, never inside
+        // one: the frame path itself is unchanged.
+        if (ara::g_quitRequested != 0) {
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            timedOut = true;
+            break;
+        }
+        auto stepped = m_app.stepOffscreenFrame();
+        if (!stepped) {
+            LOG_ERROR("run.frames failed after %llu frames: %s",
+                      static_cast<unsigned long long>(advanced), errorString(stepped.error()));
+            markFatal(stepped.error());
+            return successResponse(id,
+                                   toolResult(true, errorPayload(errorString(stepped.error()))));
+        }
+        ++advanced;
+    }
+
+    Value result = Value::makeObject();
+    result.object.emplace_back("frame", makeNumber(m_app.frameCount()));
+    result.object.emplace_back("advanced", makeNumber(advanced));
+    result.object.emplace_back("timed_out", Value::makeBool(timedOut));
+    return successResponse(id, toolResult(false, ara::json::dump(result)));
+}
+
+std::string Session::toolCapture(const Value &id, const Value &arguments) {
+    const Value *pathValue = arguments.find("path");
+    if (pathValue == nullptr || !pathValue->isString() || pathValue->text.empty()) {
+        return errorResponse(&id, -32602, "capture needs a non-empty path");
+    }
+
+    if (m_app.frameCount() == 0) {
+        return successResponse(
+            id, toolResult(true, errorPayload("no frame rendered yet; call run.frames first")));
+    }
+
+    auto captured = m_app.captureOutputImage(pathValue->text);
+    if (!captured) {
+        LOG_ERROR("capture tool failed: %s", errorString(captured.error()));
+        return successResponse(id, toolResult(true, errorPayload(errorString(captured.error()))));
+    }
+
+    std::error_code sizeError;
+    const auto bytes = std::filesystem::file_size(pathValue->text, sizeError);
+    const VkExtent2D extent = m_app.outputExtent();
+
+    Value result = Value::makeObject();
+    result.object.emplace_back("path", Value::makeString(pathValue->text));
+    result.object.emplace_back("width", makeNumber(static_cast<u64>(extent.width)));
+    result.object.emplace_back("height", makeNumber(static_cast<u64>(extent.height)));
+    result.object.emplace_back(
+        "bytes", makeNumber(sizeError ? static_cast<u64>(0) : static_cast<u64>(bytes)));
+    return successResponse(id, toolResult(false, ara::json::dump(result)));
+}
+
+std::string Session::toolQuit(const Value &id) {
+    m_quit = true;
+    Value result = Value::makeObject();
+    result.object.emplace_back("ok", Value::makeBool(true));
+    return successResponse(id, toolResult(false, ara::json::dump(result)));
+}
+
+bool writeResponse(const std::string &response) {
+    if (response.empty()) {
+        return true;
+    }
+    const std::size_t written = std::fwrite(response.data(), 1, response.size(), stdout);
+    if (written != response.size() || std::fputc('\n', stdout) == EOF) {
+        return false;
+    }
+    return std::fflush(stdout) == 0;
+}
+
+void serveLine(Session &session, std::string_view line, bool &stdoutBroken) {
+    if (line.empty()) {
+        return; // blank keepalive lines are not messages
+    }
+
+    std::string response;
+    Value message;
+    std::string parseError;
+    if (!ara::json::parse(line, message, parseError)) {
+        response = errorResponse(nullptr, -32700, "parse error: " + parseError);
+    } else {
+        response = session.handleMessage(message);
+    }
+
+    if (!writeResponse(response)) {
+        stdoutBroken = true;
+    }
+}
+
+} // namespace
+
+McpServer::McpServer(Application &app) : m_app(app) {}
+
+Result<void> Application::runMcp() { return McpServer(*this).serve(); }
+
+Result<void> McpServer::serve() {
+    LOG_INFO("MCP server listening on stdio");
+
+    Session session(m_app);
+    std::string pending;
+    bool eof = false;
+    bool stdoutBroken = false;
+
+    while (!session.quitRequested() && !session.fatal() && ara::g_quitRequested == 0) {
+        struct pollfd stdinPoll{};
+        stdinPoll.fd = STDIN_FILENO;
+        stdinPoll.events = POLLIN;
+
+        // A 200 ms timeout is what makes SIGTERM land quickly: SA_RESTART would
+        // otherwise restart a blocking read and the process would never leave.
+        const int ready = ::poll(&stdinPoll, 1, 200);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            LOG_ERROR("poll(stdin) failed: %s", std::strerror(errno));
+            m_app.shutdown();
+            return std::unexpected(ErrorCode::InvalidArgument);
+        }
+        if (ready == 0) {
+            continue;
+        }
+
+        char buffer[4096];
+        const ssize_t got = ::read(STDIN_FILENO, buffer, sizeof(buffer));
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            LOG_ERROR("read(stdin) failed: %s", std::strerror(errno));
+            m_app.shutdown();
+            return std::unexpected(ErrorCode::InvalidArgument);
+        }
+        if (got == 0) {
+            eof = true;
+        } else {
+            pending.append(buffer, static_cast<std::size_t>(got));
+        }
+
+        std::size_t newline = 0;
+        while ((newline = pending.find('\n')) != std::string::npos) {
+            std::string line = pending.substr(0, newline);
+            pending.erase(0, newline + 1);
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            serveLine(session, line, stdoutBroken);
+            if (session.quitRequested() || session.fatal() || stdoutBroken) {
+                break;
+            }
+        }
+
+        if (eof) {
+            // A final message without a trailing newline still counts.
+            if (!pending.empty() && !session.quitRequested()) {
+                serveLine(session, pending, stdoutBroken);
+                pending.clear();
+            }
+            break;
+        }
+        if (stdoutBroken) {
+            LOG_ERROR("Could not write a JSON-RPC response to stdout");
+            m_app.shutdown();
+            return std::unexpected(ErrorCode::InvalidArgument);
+        }
+    }
+
+    if (session.fatal()) {
+        m_app.shutdown();
+        return std::unexpected(session.fatalCode());
+    }
+    if (stdoutBroken) {
+        LOG_ERROR("Could not write a JSON-RPC response to stdout");
+        m_app.shutdown();
+        return std::unexpected(ErrorCode::InvalidArgument);
+    }
+
+    // Normal end (quit tool, stdin EOF or SIGTERM): same shutdown path as the CLI.
+    m_app.shutdown();
+    return {};
+}

@@ -5,8 +5,15 @@
 #include "core/Log.h"
 #include "core/Signals.h"
 
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <string>
+#include <sys/file.h>
+#include <unistd.h>
 
 namespace {
 
@@ -22,9 +29,59 @@ void installSignalHandlers() {
     sigaction(SIGINT, &action, nullptr);
 }
 
+// ── Single-instance lock (MCP mode only) ─────────────────────────────
+// Two MCP servers on one GPU share VRAM, the log file and the capture path with
+// no arbitration, so only one may run. $XDG_RUNTIME_DIR is empty in the agent
+// shell on this machine, so both "unset" and "empty" fall back to /tmp.
+class InstanceLock {
+  public:
+    ~InstanceLock() {
+        if (m_fd >= 0) {
+            ::close(m_fd);
+        }
+    }
+
+    InstanceLock() = default;
+    InstanceLock(const InstanceLock &) = delete;
+    InstanceLock &operator=(const InstanceLock &) = delete;
+
+    bool acquire(std::string &message) {
+        const std::string path = lockPath();
+        const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            message = "could not open the instance lock " + path + ": " + std::strerror(errno);
+            return false;
+        }
+        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            const int lockError = errno;
+            ::close(fd);
+            if (lockError == EWOULDBLOCK) {
+                message = "another ara instance holds " + path + " (--mcp is single-instance)";
+            } else {
+                message = "could not lock " + path + ": " + std::strerror(lockError);
+            }
+            return false;
+        }
+        m_fd = fd;
+        return true;
+    }
+
+  private:
+    static std::string lockPath() {
+        const char *runtimeDir = std::getenv("XDG_RUNTIME_DIR");
+        if (runtimeDir != nullptr && runtimeDir[0] != '\0' &&
+            ::access(runtimeDir, W_OK | X_OK) == 0) {
+            return std::string(runtimeDir) + "/ara.lock";
+        }
+        return "/tmp/ara-" + std::to_string(::getuid()) + ".lock";
+    }
+
+    int m_fd = -1;
+};
+
 ApplicationConfig configFromCli(const CliOptions &options) {
     ApplicationConfig config;
-    config.headless = options.headless;
+    config.mode = options.mode;
     config.enableValidation = !options.noValidation;
     config.width = options.width;
     config.height = options.height;
@@ -56,6 +113,17 @@ int main(int argc, char **argv) {
     }
 
     installSignalHandlers();
+
+    // MCP is a single-instance server: take the lock before the Vulkan device
+    // exists, so the second process fails without touching the GPU.
+    InstanceLock instanceLock;
+    if (cli.options.mode == RunMode::Mcp) {
+        std::string lockMessage;
+        if (!instanceLock.acquire(lockMessage)) {
+            std::fprintf(stderr, "ara: %s\n", lockMessage.c_str());
+            return 1;
+        }
+    }
 
     {
         Application app;

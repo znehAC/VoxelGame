@@ -45,7 +45,17 @@ CliParseResult parseCli(int argc, char **argv) {
             return result;
         }
         if (arg == "--headless") {
-            opt.headless = true;
+            if (opt.mode == RunMode::Mcp) {
+                return fail("--headless and --mcp are mutually exclusive");
+            }
+            opt.mode = RunMode::Headless;
+            continue;
+        }
+        if (arg == "--mcp") {
+            if (opt.mode == RunMode::Headless) {
+                return fail("--headless and --mcp are mutually exclusive");
+            }
+            opt.mode = RunMode::Mcp;
             continue;
         }
         if (arg == "--no-validation") {
@@ -119,8 +129,18 @@ CliParseResult parseCli(int argc, char **argv) {
     }
 
     // ── Cross-flag rules ────────────────────────────────────────────
-    if (opt.headless && !opt.framesSet) {
+    if (opt.mode == RunMode::Headless && !opt.framesSet) {
         return fail("--headless requires --frames N (a headless run has no window to close)");
+    }
+    if (opt.mode == RunMode::Mcp) {
+        // The server owns the frame budget: a fixed run or a one-shot capture is
+        // a CLI concern, and mixing them would make the loop ambiguous.
+        if (opt.framesSet) {
+            return fail("--mcp does not take --frames (drive frames with run.frames)");
+        }
+        if (!opt.capturePath.empty()) {
+            return fail("--mcp does not take --capture (use the capture tool)");
+        }
     }
     if (opt.captureFrameSet && opt.capturePath.empty()) {
         return fail("--capture-frame needs --capture");
@@ -130,7 +150,7 @@ CliParseResult parseCli(int argc, char **argv) {
     }
 
     // ── Mode defaults ───────────────────────────────────────────────
-    if (opt.headless) {
+    if (opt.mode != RunMode::Windowed) {
         if (opt.width == 0) {
             opt.width = 640;
         }
@@ -153,6 +173,8 @@ void printUsage(std::FILE *out) {
     std::fputs("Usage: ara [options]\n"
                "\n"
                "  --headless             run without a window (requires --frames)\n"
+               "  --mcp                  serve the MCP control surface on stdio (headless,\n"
+               "                         single instance, no --frames/--capture)\n"
                "  --frames N             run N frames and exit (mandatory with --headless)\n"
                "  --width W              frame width  (window: 1920, headless: 640)\n"
                "  --height H             frame height (window: 1080, headless: 480)\n"
@@ -161,6 +183,9 @@ void printUsage(std::FILE *out) {
                "  --no-validation        disable the Vulkan validation layer\n"
                "  --log-file PATH        mirror the log into PATH (same as ARA_LOG_FILE)\n"
                "  -h, --help             show this help and exit\n"
+               "\n"
+               "MCP tools: state.get, run.frames, capture, quit. JSON-RPC 2.0, one\n"
+               "message per line on stdin/stdout; the log stays on stderr.\n"
                "\n"
                "Exit codes: 0 success, 1 runtime failure, 2 usage error.\n",
                out);

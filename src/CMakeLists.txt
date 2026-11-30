@@ -93,6 +93,8 @@ target_link_libraries(ara-slang PRIVATE
 add_library(ara-app STATIC
     app/Application.cpp
     app/Cli.cpp
+    app/Json.cpp
+    app/Mcp.cpp
 )
 target_include_directories(ara-app PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"

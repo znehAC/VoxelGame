@@ -5,6 +5,7 @@
 #include "core/Error.h"
 #include "core/Signals.h"
 #include "core/Types.h"
+#include <chrono>
 #include <string>
 #include <vulkan/vulkan.h>
 
@@ -21,7 +22,9 @@ struct GLFWwindow;
 // Everything init() takes from the command line: no size, validation or mode is
 // hardcoded in the application any more.
 struct ApplicationConfig {
-    bool headless = false;
+    // Windowed and headless run a fixed frame budget (or none, for the window);
+    // Mcp keeps the process alive and takes frame budgets per command.
+    RunMode mode = RunMode::Windowed;
     bool enableValidation = true;
     u32 width = 1920;
     u32 height = 1080;
@@ -31,6 +34,9 @@ struct ApplicationConfig {
     std::string capturePath;      // empty = no capture
     bool captureFrameSet = false; // false = capture the last frame of the run
     u64 captureFrame = 0;         // 0-based index of the frame to capture
+
+    // Every non-windowed mode is windowless: no surface, no swapchain, no GLFW.
+    [[nodiscard]] bool headless() const { return mode != RunMode::Windowed; }
 };
 
 class Application {
@@ -42,11 +48,30 @@ class Application {
     Application &operator=(const Application &) = delete;
 
     Result<void> init(const ApplicationConfig &config);
-    // Runs the frame loop until the frame budget, the window close or a quit
-    // signal lands. Fails only on an unrecoverable environment error, so main()
-    // can exit with a non-zero code.
+    // Runs until the frame budget, the window close or a quit signal lands
+    // (windowed/headless), or until the MCP client asks to quit or stdin closes.
+    // Fails only on an unrecoverable environment error, so main() can exit with
+    // a non-zero code.
     Result<void> run();
     void shutdown();
+
+    // ── Read-only state (the MCP state.get tool, and nothing else) ──
+    [[nodiscard]] u64 frameCount() const { return m_frameCount; }
+    [[nodiscard]] f64 simulatedTime() const { return m_time; }
+    // Seconds since init() completed: the denominator of the reported fps.
+    [[nodiscard]] f64 wallTimeSeconds() const;
+    [[nodiscard]] bool headlessMode() const { return m_config.headless(); }
+    [[nodiscard]] bool validationEnabled() const { return m_config.enableValidation; }
+    [[nodiscard]] bool captureDone() const { return m_captureDone; }
+    [[nodiscard]] VkExtent2D outputExtent() const;
+
+    // ── Frame step (headless/MCP share it; never inside a frame) ────
+    // One offscreen frame: fixed simulated timestep, no acquire, no present.
+    Result<void> stepOffscreenFrame();
+
+    // Reads the output image back and writes it to `path`. Waits for the frame
+    // that produced it, so it must run after endFrame()/endOffscreenFrame().
+    Result<void> captureOutputImage(const std::string &path);
 
   private:
     // ── Subsystems (owned) ──────────────────────────────────────────
@@ -69,7 +94,10 @@ class Application {
 
     // ── Frame timing ────────────────────────────────────────────────
     f64 m_time = 0.0;
-    u32 m_frameCount = 0;
+    u64 m_frameCount = 0;
+    // Wall clock start (set when init() finishes) for the reported fps. A
+    // long-lived MCP server would wrap a u32 frame counter in ~29 h.
+    std::chrono::steady_clock::time_point m_wallStart{};
     bool m_shutdownDone = false;
     bool m_captureDone = false;
     // Last framebuffer size seen, so a resize rebuilds the swapchain exactly once.
@@ -85,6 +113,7 @@ class Application {
 
     Result<void> runWindowed();
     Result<void> runHeadless();
+    Result<void> runMcp(); // implemented in Mcp.cpp
 
     // Compute pass into m_outputImage; leaves it in TRANSFER_SRC_OPTIMAL.
     void recordCompute(VkCommandBuffer cmd);
@@ -96,9 +125,6 @@ class Application {
     // Rebuilds the storage image and the descriptor set for the current
     // swapchain extent (device must be idle or the frame not yet recorded).
     Result<void> rebuildOutputImage();
-    // Reads the output image back and writes m_config.capturePath. Waits for the
-    // frame that produced it, so it must run after endFrame()/endOffscreenFrame().
-    Result<void> captureOutputImage();
     void transitionLayout(VkCommandBuffer cmd, VkImage image, VkImageLayout oldLayout,
                           VkImageLayout newLayout);
 };

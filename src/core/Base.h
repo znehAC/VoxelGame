@@ -37,6 +37,15 @@ using f64 = double;
 inline constexpr u32 kInvalidBrick = ~0u;
 using BrickIndex = u32;
 
+// ── Process run mode ───────────────────────────────────────────────────
+// Explicit, never inferred from the "headless" flag: the MCP server is also
+// windowless but has no frame budget and a very different loop.
+enum class RunMode {
+    Windowed,
+    Headless,
+    Mcp,
+};
+
 // ── Assert macro ───────────────────────────────────────────────────────
 #ifdef ARA_DEBUG
 #define ARA_ASSERT(cond, msg)                                                                      \

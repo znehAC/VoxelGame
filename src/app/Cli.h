@@ -9,7 +9,7 @@
 
 // What the process was asked to do, before any Vulkan object exists.
 struct CliOptions {
-    bool headless = false;
+    RunMode mode = RunMode::Windowed;
     bool noValidation = false;
 
     // Frame budget. 0 means "no limit", which only a window run may ask for.
