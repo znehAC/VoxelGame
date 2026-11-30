@@ -38,6 +38,12 @@ struct JournalRecord {
 
 // Where the journal goes. Abstract on purpose: tests use an in-memory sink, the
 // next slice adds the file sink in src/platform/.
+//
+// Contract: one append() writes exactly one block and it becomes visible to a
+// reader only once sync() succeeds. If sync() fails the block must not be
+// exposed (the file sink will write it aside and publish it only after the
+// flush), so an apply that returns an error never leaves a record of an edit
+// that did not happen.
 class JournalSink {
   public:
     JournalSink() = default;
@@ -68,6 +74,10 @@ Result<std::vector<JournalRecord>> decodeJournalBatch(std::span<const u8> bytes)
 // Rebuild the world as `generateTerrain(seed)` and then the journal records in
 // strictly increasing block order (starting at 1). A gap, a repeat or a block
 // out of order fails closed (ErrorCode::OutOfRange).
+//
+// The destination map must be empty: the replay generates the seed into it
+// first, and generating into a map that already holds bricks fails with
+// WorldDoesNotFit. Call it on a fresh BrickMap (or release everything first).
 Result<void> replayJournal(BrickMap &map, u32 seed, i32 radiusBricks,
                            std::span<const JournalRecord> records);
 

@@ -8,12 +8,20 @@
 // Two origins (D9):
 //   Generation — the deterministic seed path; not journaled.
 //   Edit       — a durable edit; the block is written to the injected sink
-//                before the mutation (write-ahead) and a failing sink aborts the
-//                apply with no mutation at all.
+//                before the voxels change (write-ahead).
 //
-// The whole batch is validated before the store is touched. Touched bricks are
-// published together at the end, like revealPending(), so a brick never shows
-// up half edited.
+// An apply runs in three phases: reserve the bricks (the only fallible step),
+// write the journal block (Origin::Edit only), then commit the voxels. A batch
+// that fails in the first two phases leaves the store's voxel content and the
+// journal untouched and does not consume a sequence number, so the sink never
+// holds a record of an edit that did not happen and never repeats a seq. The
+// whole batch is validated before any of that. Touched bricks are published
+// together at the end, like revealPending(), so a brick never shows up half
+// edited.
+//
+// An Origin::Edit alias eviction is a normal cache eviction (D8) and succeeds;
+// only Origin::Generation fails with WorldDoesNotFit when a page of revealed
+// terrain would be evicted (D11).
 
 #include "core/Error.h"
 #include "world/BrickMap.h"

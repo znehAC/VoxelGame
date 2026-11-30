@@ -61,6 +61,14 @@ Result<TerrainBounds> generateTerrain(BrickMap &map, TerrainParams params) {
     const i32 radius = std::max(params.radiusBricks, 0);
     Edits edits(map, nullptr); // generation is never journaled (D9)
 
+    // D11: the 32³ page ring is a cache of 32 pages per axis, i.e. 128 bricks —
+    // radius 64. A larger radius aliases pages, and generating one over a page
+    // that already holds revealed terrain would silently truncate the world.
+    // The counter is read once around the whole loop (beginGeneration reserves
+    // the brick before Edits::apply sees it) and a single content eviction fails
+    // the generation, whatever the radius.
+    const std::size_t evictionsBefore = map.contentEvictions();
+
     // Accumulated over the bricks actually published, so the AABB never claims a
     // brick that a full pool or a ring collision kept out.
     constexpr i32 kSentinelMin = 0x7FFFFFFF;
@@ -91,10 +99,11 @@ Result<TerrainBounds> generateTerrain(BrickMap &map, TerrainParams params) {
                     continue; // the whole brick is above the surface: air
                 }
                 const IVec3 brickCoord{bx, by, bz};
-                if (map.beginGeneration(brickCoord) == kBrickEmpty) {
+                if (map.beginGeneration(brickCoord) == kBrickEmpty ||
+                    map.contentEvictions() != evictionsBefore) {
                     // The page pool cannot hold this generation: either the ring
-                    // aliases a page that already has content or no slot is left.
-                    // Fail closed instead of truncating the world (D11).
+                    // aliases a page that already has revealed terrain or no slot
+                    // is left. Fail closed instead of truncating the world (D11).
                     return std::unexpected(ErrorCode::WorldDoesNotFit);
                 }
                 std::vector<VoxelEdit> voxels;

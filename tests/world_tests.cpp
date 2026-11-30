@@ -797,6 +797,78 @@ void editEvictsWithoutError() {
     CHECK(map.voxelAt(IVec3{1024, 1, 1}).id() == 7);
 }
 
+// 40. The 32³ page ring caps the world at radius 64 bricks: a larger radius
+//     aliases pages even when the pool holds every page the generation asks
+//     for, and losing revealed terrain fails the boot (D11, commit F).
+void terrainRingAliasFails() {
+    const ara::TerrainParams params{1, 66};
+    const std::size_t pages = ara::terrainPages(params);
+    CHECK(pages == 1156);                      // 34 x 34 x 1 pages: two past the 32-page ring on x
+    BrickMap map(pages * ara::kBricksPerPage); // the pool holds all of them
+    CHECK(map.capacityPages() == pages);
+    const auto generated = ara::generateTerrain(map, params);
+    CHECK(!generated.has_value());
+    CHECK(generated.error() == ErrorCode::WorldDoesNotFit);
+    // The pool was big enough for every requested page, so this is the alias
+    // guard and not exhaustion: a page with published terrain was evicted by
+    // the ring before the loop ended.
+    CHECK(map.contentEvictions() > 0);
+}
+
+// 41. An Origin::Edit that runs out of page slots fails before the journal
+//     block: no record of an edit that did not happen, no reused seq, and the
+//     next commit continues the sequence (commit F).
+void editsOutOfMemoryKeepsJournal() {
+    BrickMap live(64); // one page: the first batch fills it, the next cannot fit
+    MemorySink sink;
+    ara::Edits edits(live, &sink);
+
+    const std::array<ara::VoxelEdit, 1> first{ara::VoxelEdit{0, 1, 0, 5}};
+    CHECK(edits.apply(first, ara::EditOrigin::Edit).has_value());
+    const u64 afterFirst = ara::terrainHash(live);
+
+    // Voxel x = 32 is page (1,0,0): another ring cell, and the pool is full.
+    const std::array<ara::VoxelEdit, 1> full{ara::VoxelEdit{32, 1, 0, 7}};
+    CHECK(!edits.apply(full, ara::EditOrigin::Edit).has_value());
+    CHECK(edits.dirtyPages().empty());
+    CHECK(ara::terrainHash(live) == afterFirst); // nothing changed, not even a page
+    CHECK(live.voxelAt(IVec3{32, 1, 0}).isAir());
+
+    const std::array<ara::VoxelEdit, 1> second{ara::VoxelEdit{1, 1, 0, 6}};
+    CHECK(edits.apply(second, ara::EditOrigin::Edit).has_value());
+    CHECK(sink.syncs == 2); // only the applies that committed reached the sink
+
+    // Blocks carry seq 1 then 2: the failed apply consumed no sequence number,
+    // so the sink never repeats one (the old bug wrote "1 2 2").
+    std::vector<u64> seqs;
+    std::size_t pos = 0;
+    while (pos + ara::kJournalHeaderBytes <= sink.bytes.size()) {
+        u64 seq = 0;
+        u32 count = 0;
+        for (u32 i = 0; i < 8; ++i) {
+            seq |= static_cast<u64>(sink.bytes[pos + 8 + i]) << (8 * i);
+        }
+        for (u32 i = 0; i < 4; ++i) {
+            count |= static_cast<u32>(sink.bytes[pos + 16 + i]) << (8 * i);
+        }
+        CHECK(count > 0);
+        seqs.push_back(seq);
+        pos +=
+            ara::kJournalHeaderBytes + static_cast<std::size_t>(count) * ara::kJournalRecordBytes;
+    }
+    CHECK(seqs.size() == 2);
+    CHECK(seqs.size() == 2 && seqs[0] == 1 && seqs[1] == 2);
+    CHECK(sink.allRecords.size() == 2); // one record per committed apply
+
+    // Replaying the sink rebuilds the live store exactly.
+    BrickMap replayed(64);
+    CHECK(ara::replayJournal(replayed, 1, 0, sink.allRecords).has_value());
+    CHECK(ara::terrainHash(replayed) == ara::terrainHash(live));
+    CHECK(replayed.voxelAt(IVec3{0, 1, 0}).id() == 5);
+    CHECK(replayed.voxelAt(IVec3{1, 1, 0}).id() == 6);
+    CHECK(replayed.voxelAt(IVec3{32, 1, 0}).isAir());
+}
+
 struct TestCase {
     const char *name;
     void (*run)();
@@ -844,6 +916,8 @@ constexpr TestCase kTests[] = {
     {"terrain-does-not-fit", terrainDoesNotFit},
     {"terrain-fits-without-evictions", terrainFitsWithoutEvictions},
     {"edit-evicts-without-error", editEvictsWithoutError},
+    {"terrain-ring-alias-fails", terrainRingAliasFails},
+    {"edits-out-of-memory-keeps-journal", editsOutOfMemoryKeepsJournal},
 };
 
 } // namespace

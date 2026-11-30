@@ -252,10 +252,14 @@ debug and release already differ on a few silhouette pixels (measured: 71 of
 - Writing: `world::Edits` is the single mutation point — a batch of voxels in
   i64 world coordinates (`ara::VoxelEdit`), validated as a whole, with
   `Generation` (not journaled) and `Edit` (write-ahead to a `JournalSink`)
-  origins. The journal format (`ARA1`, seq + CRC-32) and `decode` live in
-  `src/world/Journal`; the file sink belongs to `src/platform/` and does not
-  exist yet. `src/world/` owns the mapping from world coordinates to the
-  128^3-page residence ring; nothing outside it sees a page or the wrap.
+  origins. An apply reserves the bricks first (the only fallible step), then
+  writes and syncs the journal block, then commits the voxels: a batch that
+  fails before the commit leaves the voxel content and the journal untouched and
+  consumes no sequence number. The journal format (`ARA1`, seq + CRC-32) and
+  `decode` live in `src/world/Journal`; the file sink belongs to `src/platform/`
+  and does not exist yet. `src/world/` owns the mapping from world coordinates
+  to the 128^3-page residence ring; nothing outside it sees a page or the wrap,
+  and only `Origin::Edit` may discard a page (D8) without failing.
 - `InputManager` exists but is never instantiated; only GLFW close events are used.
   The camera is moved only through `Application::setCamera` (`camera.set` over
   MCP); there is no mouse/keyboard camera yet.
@@ -263,7 +267,7 @@ debug and release already differ on a few silhouette pixels (measured: 71 of
   right now; the build-time `slangc` step is what feeds the app.
 - `clear_image.slang` is still compiled but nothing binds it any more; the app
   loads `visibility.spv` and `shade.spv`.
-- There are tests (`ctest --preset debug|release`, 40 cases) and two versioned
+- There are tests (`ctest --preset debug|release`, 42 cases) and two versioned
   goldens, but **no CI** yet. The CLI, the headless run, the PNG capture and the
   MCP control surface (`--mcp`: `state.get`, `camera.set`, `raycast`,
   `gbuffer.sample`, `run.frames`, `capture`, `quit`) exist; `world.edit`, `bench.report`, `log.tail`, JSON logs,

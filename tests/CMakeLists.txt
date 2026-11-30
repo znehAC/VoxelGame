@@ -50,6 +50,8 @@ set(ara_world_cases
     terrain-does-not-fit
     terrain-fits-without-evictions
     edit-evicts-without-error
+    terrain-ring-alias-fails
+    edits-out-of-memory-keeps-journal
 )
 foreach(case IN LISTS ara_world_cases)
     add_test(NAME "ara-world.${case}" COMMAND ara-world-tests "${case}")

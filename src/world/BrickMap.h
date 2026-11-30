@@ -165,6 +165,11 @@ class BrickMap {
     BrickIndex beginGeneration(IVec3 brickCoord);
 
     // Existing brick (published or pending) for a world-space brick coordinate,
+    // or kBrickEmpty. Const lookup: it never allocates.
+    [[nodiscard]] BrickIndex findBrickForWrite(BrickCoord64 brickCoord) const noexcept;
+    [[nodiscard]] BrickIndex findBrickForWrite(IVec3 brickCoord) const noexcept;
+
+    // Existing brick (published or pending) for a world-space brick coordinate,
     // or allocate its page and reserve it. Used by world::Edits, which speaks
     // i64 and must be able to touch a page outside the current ring window.
     BrickIndex ensureBrickForWrite(BrickCoord64 brickCoord);
@@ -177,6 +182,8 @@ class BrickMap {
     // deliberately not cleared — the top grid slot is what invalidates the brick,
     // and the next allocation clears it. The page itself stays resident.
     void release(IVec3 brickCoord) noexcept;
+    // Same, for the i64 coordinate world::Edits speaks (published or pending).
+    void releaseBrick(BrickCoord64 brickCoord) noexcept;
 
     // Voxel access in world voxel coordinates. Reads outside any published brick
     // return air. Writes succeed when the target brick is allocated (published or
@@ -209,11 +216,8 @@ class BrickMap {
     };
 
     void resetBrick(BrickIndex index, BrickCoord64 brickCoord) noexcept;
-    [[nodiscard]] BrickIndex findBrickForWrite(BrickCoord64 brickCoord) const noexcept;
-    [[nodiscard]] BrickIndex findBrickForWrite(IVec3 brickCoord) const noexcept;
     [[nodiscard]] PackedVoxel voxelInBrick(BrickIndex index, IVec3 local) const noexcept;
     bool setVoxelInBrick(BrickIndex index, IVec3 local, PackedVoxel voxel) noexcept;
-    void releaseBrick(BrickCoord64 brickCoord) noexcept;
     void evictPage(PageCoord page);
     [[nodiscard]] static std::size_t ringPageIndex(PageCoord page) noexcept;
     [[nodiscard]] bool pageHasPublishedBrick(BrickIndex pageSlot) const noexcept;
