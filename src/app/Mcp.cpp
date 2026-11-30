@@ -403,7 +403,7 @@ bool writeResponse(const std::string &response) {
     return std::fflush(stdout) == 0;
 }
 
-void serveLine(Session &session, std::string_view line, bool &stdoutBroken) {
+void serveLine(Session &session, std::string_view line, bool &stdoutBroken, int &stdoutError) {
     if (line.empty()) {
         return; // blank keepalive lines are not messages
     }
@@ -419,6 +419,7 @@ void serveLine(Session &session, std::string_view line, bool &stdoutBroken) {
 
     if (!writeResponse(response)) {
         stdoutBroken = true;
+        stdoutError = errno; // EPIPE when the client closed the pipe
     }
 }
 
@@ -438,6 +439,7 @@ Result<void> McpServer::serve() {
     bool discarding = false;  // an oversized line is being dropped up to its '\n'
     bool eof = false;
     bool stdoutBroken = false;
+    int stdoutError = 0;
 
     while (!session.quitRequested() && !session.fatal() && ara::g_quitRequested == 0) {
         struct pollfd stdinPoll{};
@@ -498,6 +500,7 @@ Result<void> McpServer::serve() {
                 if (!writeResponse(errorResponse(nullptr, -32700,
                                                  "parse error: line exceeds the 1 MiB limit"))) {
                     stdoutBroken = true;
+                    stdoutError = errno;
                     break;
                 }
                 consumed = newline + 1;
@@ -510,7 +513,7 @@ Result<void> McpServer::serve() {
             if (!line.empty() && line.back() == '\r') {
                 line.remove_suffix(1);
             }
-            serveLine(session, line, stdoutBroken);
+            serveLine(session, line, stdoutBroken, stdoutError);
             if (session.quitRequested() || session.fatal() || stdoutBroken) {
                 break;
             }
@@ -536,6 +539,7 @@ Result<void> McpServer::serve() {
             if (!writeResponse(
                     errorResponse(nullptr, -32700, "parse error: line exceeds the 1 MiB limit"))) {
                 stdoutBroken = true;
+                stdoutError = errno;
                 break;
             }
         }
@@ -547,15 +551,10 @@ Result<void> McpServer::serve() {
                 if (line.back() == '\r') {
                     line.remove_suffix(1);
                 }
-                serveLine(session, line, stdoutBroken);
+                serveLine(session, line, stdoutBroken, stdoutError);
                 pending.clear();
             }
             break;
-        }
-        if (stdoutBroken) {
-            LOG_ERROR("Could not write a JSON-RPC response to stdout");
-            m_app.shutdown();
-            return std::unexpected(ErrorCode::InvalidArgument);
         }
     }
 
@@ -564,7 +563,12 @@ Result<void> McpServer::serve() {
         return std::unexpected(session.fatalCode());
     }
     if (stdoutBroken) {
-        LOG_ERROR("Could not write a JSON-RPC response to stdout");
+        if (stdoutError == EPIPE) {
+            LOG_ERROR("stdout pipe closed (EPIPE): the client went away; shutting down");
+        } else {
+            LOG_ERROR("Could not write a JSON-RPC response to stdout: %s",
+                      std::strerror(stdoutError));
+        }
         m_app.shutdown();
         return std::unexpected(ErrorCode::InvalidArgument);
     }

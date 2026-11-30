@@ -27,6 +27,15 @@ void installSignalHandlers() {
     action.sa_flags = SA_RESTART; // keep blocked Vulkan calls from failing on EINTR
     sigaction(SIGTERM, &action, nullptr);
     sigaction(SIGINT, &action, nullptr);
+
+    // A client that goes away (an --mcp client closing stdout, a pipe consumer
+    // dying) must not kill the process with SIGPIPE (exit 141): ignore it, so
+    // the write fails with EPIPE and the MCP loop reports it and exits 1
+    // through the normal failure path.
+    struct sigaction ignorePipe{};
+    ignorePipe.sa_handler = SIG_IGN;
+    sigemptyset(&ignorePipe.sa_mask);
+    sigaction(SIGPIPE, &ignorePipe, nullptr);
 }
 
 // ── Single-instance lock (MCP mode only) ─────────────────────────────
