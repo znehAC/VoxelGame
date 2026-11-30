@@ -16,9 +16,12 @@ namespace ara {
 
 struct RaycastHit {
     bool hit = false;
-    f32 t = 0.0f;     // euclidean distance from the origin, metres
-    IVec3 voxel{0};   // world voxel coordinate of the first solid voxel
-    u8 face = 0;      // 0 = +X, 1 = -X, 2 = +Y, 3 = -Y, 4 = +Z, 5 = -Z
+    f32 t = 0.0f;   // euclidean distance from the origin, metres
+    IVec3 voxel{0}; // world voxel coordinate of the first solid voxel
+    // 0 = +X, 1 = -X, 2 = +Y, 3 = -Y, 4 = +Z, 5 = -Z. Only meaningful for
+    // t > 0: an origin already inside a solid voxel returns t = 0 with an
+    // arbitrary face (the visibility shader behaves the same way).
+    u8 face = 0;
     u16 material = 0; // PackedVoxel::id() of the voxel hit
 };
 

@@ -104,6 +104,9 @@ class Application {
     // CPU oracle over the resident world (metres in, metres out).
     [[nodiscard]] ara::RaycastHit raycast(const Vec3 &origin, const Vec3 &direction,
                                           f32 maxDistance) const;
+    // Extent of the G-buffer `gbuffer.sample` reads (same as the output image);
+    // lets the MCP layer reject out-of-range pixels before narrowing them.
+    [[nodiscard]] VkExtent2D gbufferExtent() const;
     // Reads one texel of the last frame's G-buffer. Waits for the frame.
     [[nodiscard]] Result<GBufferSample> sampleGbuffer(u32 x, u32 y);
 

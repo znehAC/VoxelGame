@@ -132,9 +132,9 @@ is dropped up to its newline without buffering, and the server keeps serving.
 | `state.get` | — | `frame`, `sim_time_s`, `wall_time_s`, `fps` (frames / wall time since init), `mode`, `headless`, `validation`, `extent`, `capture_done`, `camera{pos,yaw,pitch}`, `world{bricks_allocated,capacity,seed,radius_bricks,bounds{min,max}}` (radius and bounds are the effective ones, after the clamp) |
 | `camera.set` | `pos` `[x,y,z]` metres, `yaw`, `pitch` degrees | the camera as stored; `pitch` is clamped to ±89. Right-handed about `+Y`: yaw 0 looks down `-Z`, `+90` down `-X`. Values are checked after the `f32` cast, so NaN/inf and shapes like `pos` with 2 entries are `-32602` and leave the camera untouched |
 | `raycast` | `origin` `[x,y,z]` metres, `dir` `[dx,dy,dz]` (normalised here, zero/NaN rejected), `max_distance` metres (optional) | `{hit,t,voxel,face,material}` from `ara::raycastWorld` — the CPU oracle for what `visibility.slang` does on the GPU: two-level DDA clipped to the world bounds, `t` euclidean in metres, face `0=+X 1=-X 2=+Y 3=-Y 4=+Z 5=-Z`, `material` the voxel id |
-| `gbuffer.sample` | `x`, `y` pixel of the last rendered frame | `{hit,distance,depth,material,face,normal}` read back from one texel of the G-buffer. This is the only readout outside `capture`; coordinates outside the extent are `-32602` |
+| `gbuffer.sample` | `x`, `y` pixel of the last rendered frame | `{hit,distance,depth,material,face,normal}` read back from one texel of the G-buffer. This is the only readout outside `capture`; coordinates are validated as integers **before** narrowing, so `2^32+5` is rejected, and a pixel outside the extent is `-32602`. With no frame rendered yet the result is an `isError` tool result (`no frame rendered yet`), not `-32602` |
 | `run.frames` | `n` (1..1000000), `timeout_ms` (default 10000) | `frame`, `advanced`, `timed_out`; the deadline and the quit flag are checked between frames |
-| `capture` | `path` | `path`, `width`, `height`, `bytes`; same readback + PNG rule as `--capture`, size from the output image |
+| `capture` | `path` | `path`, `width`, `height`, `bytes`; same readback + PNG rule as `--capture`, size from the output image. With no frame rendered yet the result is an `isError` tool result, not `-32602` |
 | `quit` | — | `{ok:true}`, then a clean shutdown |
 
 ```sh
@@ -232,7 +232,10 @@ debug and release already differ on a few silhouette pixels (measured: 71 of
   deterministic terrain in `BrickMap`; the visibility pass ray-marches it per
   voxel (brick DDA + voxel DDA) into a G-buffer, and the shade pass lights it.
   There is no reverse-Z (no graphics pipeline yet), no shadows/AO/GI, no
-  jitter/TAA, and the whole world must fit the brick pool (2^18 bricks here).
+  jitter/TAA, and the whole world must fit the brick pool: 243,148 bricks is
+  what 256 MiB of resident brick data buys (256 MiB / 1104 B per brick), and
+  `state.get` reports the effective `world.capacity` after any clamp by
+  `maxStorageBufferRange`.
 - `InputManager` exists but is never instantiated; only GLFW close events are used.
   The camera is moved only through `Application::setCamera` (`camera.set` over
   MCP); there is no mouse/keyboard camera yet.

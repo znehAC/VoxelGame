@@ -781,6 +781,13 @@ ara::RaycastHit Application::raycast(const Vec3 &origin, const Vec3 &direction,
     return ara::raycastWorld(*m_world, m_worldBounds, origin, direction, maxDistance);
 }
 
+VkExtent2D Application::gbufferExtent() const {
+    if (!m_gDepth) {
+        return {0, 0};
+    }
+    return m_gDepth->extent();
+}
+
 Result<GBufferSample> Application::sampleGbuffer(u32 x, u32 y) {
     if (!m_gDepth || !m_gDistance || !m_gNormal || !m_gMaterial) {
         return std::unexpected(ErrorCode::InvalidArgument);

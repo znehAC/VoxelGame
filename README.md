@@ -55,7 +55,9 @@ clamped with a warning and `state.get` always reports the effective radius.
 speaking JSON-RPC 2.0 on stdio, one message per line. Tools: `state.get` (frame,
 time, extent, camera, world stats and brick bounds), `camera.set` (position in
 metres, yaw/pitch in degrees, RH `+Y`: yaw 0 looks down `-Z`, `+90` down `-X`),
-`raycast` (the CPU oracle: first solid voxel, distance, face, material),
+`raycast` (the CPU oracle: first solid voxel, distance, face, material; `face`
+is only meaningful when `t > 0` — an origin inside solid returns `t = 0` with an
+arbitrary face),
 `gbuffer.sample` (one texel of the last frame's G-buffer: hit, distance, depth,
 material, face, normal), `run.frames`, `capture`, `quit`. It is single-instance (exclusive lock under `$XDG_RUNTIME_DIR`, falling
 back to `/tmp`) and keeps stdout for protocol frames only — the log goes to

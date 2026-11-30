@@ -539,6 +539,12 @@ std::string Session::toolGbufferSample(const Value &id, const Value &arguments) 
     if (yValue == nullptr || !yValue->asInt(y) || y < 0) {
         return errorResponse(&id, -32602, "gbuffer.sample needs a non-negative integer y");
     }
+    // Range-check as i64, before narrowing to u32: (u32)4294967301 wraps to 5
+    // and would silently sample the wrong texel with a success response.
+    const VkExtent2D extent = m_app.gbufferExtent();
+    if (x >= static_cast<i64>(extent.width) || y >= static_cast<i64>(extent.height)) {
+        return errorResponse(&id, -32602, "gbuffer.sample is outside the frame extent");
+    }
     if (m_app.frameCount() == 0) {
         return successResponse(
             id, toolResult(true, errorPayload("no frame rendered yet; call run.frames first")));
