@@ -28,9 +28,9 @@ inline constexpr i32 kBrickVolume = kBrickSize * kBrickSize * kBrickSize;
 inline constexpr i32 kPageBricksPerAxis = 4;
 inline constexpr i32 kPageVoxelsPerAxis = kPageBricksPerAxis * kBrickSize; // 32
 inline constexpr i32 kPageShift = 5;                                       // 32 == 1 << 5
-inline constexpr std::size_t kBricksPerPage =
-    static_cast<std::size_t>(kPageBricksPerAxis) * static_cast<std::size_t>(kPageBricksPerAxis) *
-    static_cast<std::size_t>(kPageBricksPerAxis); // 64
+inline constexpr std::size_t kBricksPerPage = static_cast<std::size_t>(kPageBricksPerAxis) *
+                                              static_cast<std::size_t>(kPageBricksPerAxis) *
+                                              static_cast<std::size_t>(kPageBricksPerAxis); // 64
 
 // The top grid is a 128³ ring of brick-pool indices that wraps modulo 128 on
 // all three axes (Y included), so the resident set stays centred on the player.

@@ -95,6 +95,10 @@ class Application {
     void setCamera(const Vec3 &position, f32 yawDegrees, f32 pitchDegrees);
     [[nodiscard]] std::size_t worldBricksAllocated() const;
     [[nodiscard]] std::size_t worldBrickCapacity() const;
+    [[nodiscard]] std::size_t worldCapacityPages() const;
+    [[nodiscard]] std::size_t worldPagesResident() const;
+    // Content hash of the resident pages (world_hash in state.get).
+    [[nodiscard]] u64 worldHash() const;
     [[nodiscard]] u32 worldSeed() const { return m_config.worldSeed; }
     // Effective radius actually generated (already clamped to kMaxTerrainRadiusBricks).
     [[nodiscard]] i32 worldRadiusBricks() const { return m_config.worldRadiusBricks; }

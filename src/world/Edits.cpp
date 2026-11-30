@@ -9,9 +9,7 @@ namespace ara {
 namespace {
 
 bool inEditRange(const VoxelEdit &edit) noexcept {
-    const auto valid = [](i64 value) {
-        return value >= -kMaxWorldCoord && value < kMaxWorldCoord;
-    };
+    const auto valid = [](i64 value) { return value >= -kMaxWorldCoord && value < kMaxWorldCoord; };
     return valid(edit.x) && valid(edit.y) && valid(edit.z);
 }
 

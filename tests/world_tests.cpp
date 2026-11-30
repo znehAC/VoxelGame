@@ -297,11 +297,11 @@ void deferredReveal() {
 // 14. Pages are the allocation unit: two pages fit 128 bricks, a third page
 //     fails cleanly, and a second allocation of the same brick fails.
 void poolExhaustion() {
-    BrickMap map(128); // two pages
-    CHECK(map.allocate(IVec3{0, 0, 0}) != ara::kBrickEmpty); // page 0
-    CHECK(map.allocate(IVec3{0, 0, 0}) == ara::kBrickEmpty); // brick taken
-    CHECK(map.allocate(IVec3{1, 0, 0}) != ara::kBrickEmpty); // same page, free brick
-    CHECK(map.allocate(IVec3{8, 0, 0}) != ara::kBrickEmpty); // page 2
+    BrickMap map(128);                                        // two pages
+    CHECK(map.allocate(IVec3{0, 0, 0}) != ara::kBrickEmpty);  // page 0
+    CHECK(map.allocate(IVec3{0, 0, 0}) == ara::kBrickEmpty);  // brick taken
+    CHECK(map.allocate(IVec3{1, 0, 0}) != ara::kBrickEmpty);  // same page, free brick
+    CHECK(map.allocate(IVec3{8, 0, 0}) != ara::kBrickEmpty);  // page 2
     CHECK(map.allocate(IVec3{16, 0, 0}) == ara::kBrickEmpty); // no page left
     CHECK(map.allocatedCount() == 3);
 }
@@ -616,18 +616,16 @@ void worldHashOneVoxel() {
 
 // 31. A journal block round-trips through the binary format.
 void journalRoundtrip() {
-    const std::array<ara::JournalRecord, 2> input{
-        ara::JournalRecord{1, -2, 3, 4, 7}, ara::JournalRecord{-5, 6, -7, 0, 7}};
+    const std::array<ara::JournalRecord, 2> input{ara::JournalRecord{1, -2, 3, 4, 7},
+                                                  ara::JournalRecord{-5, 6, -7, 0, 7}};
     const auto encoded = ara::encodeJournalBatch(input);
     CHECK(encoded.has_value());
     if (!encoded) {
         return;
     }
-    CHECK(encoded->size() ==
-          ara::kJournalHeaderBytes + input.size() * ara::kJournalRecordBytes);
-    CHECK(encoded->size() >= 4 &&
-          (*encoded)[0] == 0x41 && (*encoded)[1] == 0x52 && (*encoded)[2] == 0x41 &&
-          (*encoded)[3] == 0x31); // "ARA1"
+    CHECK(encoded->size() == ara::kJournalHeaderBytes + input.size() * ara::kJournalRecordBytes);
+    CHECK(encoded->size() >= 4 && (*encoded)[0] == 0x41 && (*encoded)[1] == 0x52 &&
+          (*encoded)[2] == 0x41 && (*encoded)[3] == 0x31); // "ARA1"
     const auto decoded = ara::decodeJournalBatch(*encoded);
     CHECK(decoded.has_value());
     if (!decoded || decoded->size() != input.size()) {
@@ -683,9 +681,8 @@ void replayMatchesLive() {
     ara::generateTerrain(live, {7, 3});
     MemorySink sink;
     ara::Edits edits(live, &sink);
-    const std::array<ara::VoxelEdit, 3> batch{ara::VoxelEdit{1, 30, 1, 5},
-                                              ara::VoxelEdit{2, 41, 2, 5},
-                                              ara::VoxelEdit{0, 1, 0, 0}};
+    const std::array<ara::VoxelEdit, 3> batch{
+        ara::VoxelEdit{1, 30, 1, 5}, ara::VoxelEdit{2, 41, 2, 5}, ara::VoxelEdit{0, 1, 0, 0}};
     const auto applied = edits.apply(batch, ara::EditOrigin::Edit);
     CHECK(applied.has_value());
     CHECK(edits.dirtyPages().size() == 2);
@@ -700,10 +697,9 @@ void replayMatchesLive() {
     CHECK(ara::replayJournal(replayed, 7, 3, *decoded).has_value());
     CHECK(ara::terrainHash(replayed) == ara::terrainHash(live));
 
-    const std::array<IVec3, 10> samples{IVec3{1, 30, 1}, IVec3{2, 41, 2}, IVec3{0, 1, 0},
-                                        IVec3{-3, 2, 4}, IVec3{5, 10, -2}, IVec3{-8, 0, -8},
-                                        IVec3{0, 25, 0}, IVec3{3, 3, 3},   IVec3{-1, 1, -1},
-                                        IVec3{6, 20, 6}};
+    const std::array<IVec3, 10> samples{
+        IVec3{1, 30, 1},  IVec3{2, 41, 2}, IVec3{0, 1, 0}, IVec3{-3, 2, 4},  IVec3{5, 10, -2},
+        IVec3{-8, 0, -8}, IVec3{0, 25, 0}, IVec3{3, 3, 3}, IVec3{-1, 1, -1}, IVec3{6, 20, 6}};
     for (const IVec3 &sample : samples) {
         CHECK(replayed.voxelAt(sample).packed == live.voxelAt(sample).packed);
     }
@@ -734,8 +730,7 @@ void worldHashOrderMatters() {
         ara::generateTerrain(map, {1, 3});
         MemorySink sink;
         ara::Edits edits(map, &sink);
-        std::array<ara::VoxelEdit, 2> batch{ara::VoxelEdit{0, 1, 0, 5},
-                                           ara::VoxelEdit{0, 1, 0, 0}};
+        std::array<ara::VoxelEdit, 2> batch{ara::VoxelEdit{0, 1, 0, 5}, ara::VoxelEdit{0, 1, 0, 0}};
         if (!stoneFirst) {
             std::swap(batch[0], batch[1]);
         }

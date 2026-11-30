@@ -412,10 +412,19 @@ std::string Session::toolStateGet(const Value &id) {
     Value world = Value::makeObject();
     world.object.emplace_back("bricks_allocated",
                               makeNumber(static_cast<u64>(m_app.worldBricksAllocated())));
-    world.object.emplace_back("capacity", makeNumber(static_cast<u64>(m_app.worldBrickCapacity())));
+    world.object.emplace_back("capacity_pages",
+                              makeNumber(static_cast<u64>(m_app.worldCapacityPages())));
+    world.object.emplace_back("capacity_bricks",
+                              makeNumber(static_cast<u64>(m_app.worldBrickCapacity())));
+    world.object.emplace_back("pages_resident",
+                              makeNumber(static_cast<u64>(m_app.worldPagesResident())));
     world.object.emplace_back("seed", makeNumber(static_cast<u64>(m_app.worldSeed())));
     world.object.emplace_back("radius_bricks",
                               makeNumber(static_cast<i64>(m_app.worldRadiusBricks())));
+    char worldHashText[17];
+    std::snprintf(worldHashText, sizeof worldHashText, "%016llx",
+                  static_cast<unsigned long long>(m_app.worldHash()));
+    world.object.emplace_back("world_hash", Value::makeString(worldHashText));
     const ara::TerrainBounds &bounds = m_app.worldBounds();
     Value boundsObject = Value::makeObject();
     Value minBrick = Value::makeArray();

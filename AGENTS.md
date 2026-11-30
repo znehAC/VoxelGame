@@ -12,7 +12,9 @@ compute `visibility` pass ray-casts one ray per pixel through bricks and voxels
 into a G-buffer, a second `shade` pass lights it into a storage image that is
 blitted to the swapchain. Camera (driven over MCP), `--seed`/`--world-radius`, a
 CPU `raycastWorld` oracle, `gbuffer.sample` and two versioned golden captures
-exist; LOD/streaming, physics and gameplay do not.
+exist; the world is grown and hashed per 32^3-voxel page and `world::Edits`
+is the mutation point (journaled in memory only, no file sink yet).
+LOD/streaming, physics and gameplay do not.
 
 ## Requirements
 
@@ -129,7 +131,7 @@ is dropped up to its newline without buffering, and the server keeps serving.
 
 | Tool | Arguments | Result text |
 |---|---|---|
-| `state.get` | — | `frame`, `sim_time_s`, `wall_time_s`, `fps` (frames / wall time since init), `mode`, `headless`, `validation`, `extent`, `capture_done`, `camera{pos,yaw,pitch}`, `world{bricks_allocated,capacity,seed,radius_bricks,bounds{min,max}}` (radius and bounds are the effective ones, after the clamp) |
+| `state.get` | — | `frame`, `sim_time_s`, `wall_time_s`, `fps` (frames / wall time since init), `mode`, `headless`, `validation`, `extent`, `capture_done`, `camera{pos,yaw,pitch}`, `world{capacity_pages,capacity_bricks,pages_resident,bricks_allocated,seed,radius_bricks,bounds{min,max},world_hash}` (radius and bounds are the effective ones, after the clamp). `pages_resident ≤ capacity_pages` and `bricks_allocated ≤ pages_resident*64`; `world_hash` is `%016llx` over the resident pages' content and does not depend on the pool capacity |
 | `camera.set` | `pos` `[x,y,z]` metres, `yaw`, `pitch` degrees | the camera as stored; `pitch` is clamped to ±89. Right-handed about `+Y`: yaw 0 looks down `-Z`, `+90` down `-X`. Values are checked after the `f32` cast, so NaN/inf and shapes like `pos` with 2 entries are `-32602` and leave the camera untouched |
 | `raycast` | `origin` `[x,y,z]` metres, `dir` `[dx,dy,dz]` (normalised here, zero/NaN rejected), `max_distance` metres (optional) | `{hit,t,voxel,face,material}` from `ara::raycastWorld` — the CPU oracle for what `visibility.slang` does on the GPU: two-level DDA clipped to the world bounds, `t` euclidean in metres, face `0=+X 1=-X 2=+Y 3=-Y 4=+Z 5=-Z`, `material` the voxel id |
 | `gbuffer.sample` | `x`, `y` pixel of the last rendered frame | `{hit,distance,depth,material,face,normal}` read back from one texel of the G-buffer. This is the only readout outside `capture`; coordinates are validated as integers **before** narrowing, so `2^32+5` is rejected, and a pixel outside the extent is `-32602`. With no frame rendered yet the result is an `isError` tool result (`no frame rendered yet`), not `-32602` |
@@ -194,9 +196,12 @@ src/gpu/                VulkanContext (instance/device/swapchain),
 src/slang/              SlangCompiler (runtime compilation, unused for now),
                         ShaderRegistry
 src/world/              ara-world: Voxel (packed u16, 5 cm), Morton, BrickMap
-                        (8^3 bricks, 128^3 wrapping top grid, deferred reveal),
-                        Terrain (deterministic heightmap generator, bounds, hash),
-                        Raycast (two-level DDA + world bounds — the GPU oracle).
+                        (8^3 bricks, 32^3-voxel pages of 64 contiguous slots,
+                        128^3-visible residence ring, deferred reveal),
+                        Edits (single mutation point, i64 world coords),
+                        Journal (ARA1 WAL format + JournalSink, no filesystem),
+                        Terrain (deterministic heightmap generator, bounds,
+                        world hash), Raycast (two-level DDA + world bounds).
                         No Vulkan/Slang/GLFW, linkable by tests alone
 tests/                  world tests (one ctest case each) + tests/golden/
 cmake/                  CompilerSettings, FetchDependencies, ShaderBuild
@@ -209,7 +214,7 @@ GLFW. Link order matters; keep the dependency direction one-way.
 
 ## Tests
 
-`ctest --preset debug` (or `release`) runs 25 named cases: 24 `ara-world.<case>`
+`ctest --preset debug` (or `release`) runs 37 named cases: 36 `ara-world.<case>`
 against the `ara-world-tests` binary (no GPU, no window) plus
 `ara-app.headless-silent`, which runs the real `ara --headless --frames 1` and
 fails if stderr carries a `VK[` (any level, warnings included) or `VUID` line. Each world case is
@@ -235,10 +240,19 @@ debug and release already differ on a few silhouette pixels (measured: 71 of
   deterministic terrain in `BrickMap`; the visibility pass ray-marches it per
   voxel (brick DDA + voxel DDA) into a G-buffer, and the shade pass lights it.
   There is no reverse-Z (no graphics pipeline yet), no shadows/AO/GI, no
-  jitter/TAA, and the whole world must fit the brick pool: 243,148 bricks is
-  what 256 MiB of resident brick data buys (256 MiB / 1104 B per brick), and
-  `state.get` reports the effective `world.capacity` after any clamp by
-  `maxStorageBufferRange`.
+  jitter/TAA, and the whole world must fit the brick pool. The pool is allocated
+  in **pages**: 32^3 voxels = 4^3 bricks = 64 contiguous brick slots, 70,656 B
+  each, so 256 MiB buys 3,799 pages = **243,136 bricks** (12 bricks of the
+  1,104-byte-per-brick budget stay unaddressable). `state.get` reports
+  `capacity_pages`/`capacity_bricks` after any clamp by `maxStorageBufferRange`,
+  plus `pages_resident` and `bricks_allocated`.
+- Writing: `world::Edits` is the single mutation point — a batch of voxels in
+  i64 world coordinates (`ara::VoxelEdit`), validated as a whole, with
+  `Generation` (not journaled) and `Edit` (write-ahead to a `JournalSink`)
+  origins. The journal format (`ARA1`, seq + CRC-32) and `decode` live in
+  `src/world/Journal`; the file sink belongs to `src/platform/` and does not
+  exist yet. `src/world/` owns the mapping from world coordinates to the
+  128^3-page residence ring; nothing outside it sees a page or the wrap.
 - `InputManager` exists but is never instantiated; only GLFW close events are used.
   The camera is moved only through `Application::setCamera` (`camera.set` over
   MCP); there is no mouse/keyboard camera yet.
@@ -246,7 +260,7 @@ debug and release already differ on a few silhouette pixels (measured: 71 of
   right now; the build-time `slangc` step is what feeds the app.
 - `clear_image.slang` is still compiled but nothing binds it any more; the app
   loads `visibility.spv` and `shade.spv`.
-- There are tests (`ctest --preset debug|release`, 25 cases) and two versioned
+- There are tests (`ctest --preset debug|release`, 37 cases) and two versioned
   goldens, but **no CI** yet. The CLI, the headless run, the PNG capture and the
   MCP control surface (`--mcp`: `state.get`, `camera.set`, `raycast`,
   `gbuffer.sample`, `run.frames`, `capture`, `quit`) exist; `world.edit`, `bench.report`, `log.tail`, JSON logs,

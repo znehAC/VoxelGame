@@ -792,6 +792,16 @@ std::size_t Application::worldBricksAllocated() const {
 
 std::size_t Application::worldBrickCapacity() const { return m_world ? m_world->capacity() : 0; }
 
+std::size_t Application::worldCapacityPages() const {
+    return m_world ? m_world->capacityPages() : 0;
+}
+
+std::size_t Application::worldPagesResident() const {
+    return m_world ? m_world->pagesResident() : 0;
+}
+
+u64 Application::worldHash() const { return m_world ? m_world->worldHash() : 0; }
+
 ara::RaycastHit Application::raycast(const Vec3 &origin, const Vec3 &direction,
                                      f32 maxDistance) const {
     if (!m_world) {

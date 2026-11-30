@@ -172,8 +172,7 @@ Result<void> replayJournal(BrickMap &map, u32 seed, i32 radiusBricks,
         batch.clear();
         while (index < records.size() && records[index].seq == seq) {
             const JournalRecord &record = records[index];
-            if (!inRecordRange(record.x) || !inRecordRange(record.y) ||
-                !inRecordRange(record.z)) {
+            if (!inRecordRange(record.x) || !inRecordRange(record.y) || !inRecordRange(record.z)) {
                 return std::unexpected(ErrorCode::OutOfRange);
             }
             batch.push_back(VoxelEdit{record.x, record.y, record.z, record.voxel});

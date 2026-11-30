@@ -120,12 +120,11 @@ void BrickMap::resetPage(BrickIndex pageSlot) noexcept {
     // A reset page owns no reveal: drop anything still pending in it.
     const BrickIndex low = pageSlot * static_cast<BrickIndex>(kBricksPerPage);
     const BrickIndex high = low + static_cast<BrickIndex>(kBricksPerPage);
-    m_pendingReveals.erase(
-        std::remove_if(m_pendingReveals.begin(), m_pendingReveals.end(),
-                       [low, high](const PendingReveal &pending) {
-                           return pending.index >= low && pending.index < high;
-                       }),
-        m_pendingReveals.end());
+    m_pendingReveals.erase(std::remove_if(m_pendingReveals.begin(), m_pendingReveals.end(),
+                                          [low, high](const PendingReveal &pending) {
+                                              return pending.index >= low && pending.index < high;
+                                          }),
+                           m_pendingReveals.end());
 }
 
 void BrickMap::resetBrick(BrickIndex index, BrickCoord64 brickCoord) noexcept {
@@ -138,10 +137,9 @@ void BrickMap::resetBrick(BrickIndex index, BrickCoord64 brickCoord) noexcept {
         m_occupancy[occBase + i] = 0;
     }
     BrickHeader header{};
-    header.worldCoordPacked =
-        BrickHeader::packCoord(static_cast<u32>(brickCoord.x & 0x1FFu),
-                               static_cast<u32>(brickCoord.y & 0x1FFu),
-                               static_cast<u32>(brickCoord.z & 0x1FFu));
+    header.worldCoordPacked = BrickHeader::packCoord(static_cast<u32>(brickCoord.x & 0x1FFu),
+                                                     static_cast<u32>(brickCoord.y & 0x1FFu),
+                                                     static_cast<u32>(brickCoord.z & 0x1FFu));
     m_headers[index] = header;
 }
 
@@ -166,12 +164,11 @@ void BrickMap::evictPage(PageCoord page) {
     }
     const BrickIndex low = slot * static_cast<BrickIndex>(kBricksPerPage);
     const BrickIndex high = low + static_cast<BrickIndex>(kBricksPerPage);
-    m_pendingReveals.erase(
-        std::remove_if(m_pendingReveals.begin(), m_pendingReveals.end(),
-                       [low, high](const PendingReveal &pending) {
-                           return pending.index >= low && pending.index < high;
-                       }),
-        m_pendingReveals.end());
+    m_pendingReveals.erase(std::remove_if(m_pendingReveals.begin(), m_pendingReveals.end(),
+                                          [low, high](const PendingReveal &pending) {
+                                              return pending.index >= low && pending.index < high;
+                                          }),
+                           m_pendingReveals.end());
 
     m_ringOccupied[ringPageIndex(page)] = 0;
     m_pageSlots.erase(it);
@@ -323,8 +320,7 @@ BrickIndex BrickMap::beginGeneration(IVec3 brickCoord) {
     const BrickCoord64 brick{brickCoord.x, brickCoord.y, brickCoord.z};
     const PageCoord page = brickToPage(brick);
     const std::size_t ring = ringPageIndex(page);
-    const bool pageResident =
-        m_ringOccupied[ring] != 0 && m_ringPage[ring] == page;
+    const bool pageResident = m_ringOccupied[ring] != 0 && m_ringPage[ring] == page;
     if (pageResident && findBrickForWrite(brick) != kBrickEmpty) {
         return kBrickEmpty;
     }
