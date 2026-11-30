@@ -212,7 +212,7 @@ GLFW. Link order matters; keep the dependency direction one-way.
 `ctest --preset debug` (or `release`) runs 25 named cases: 24 `ara-world.<case>`
 against the `ara-world-tests` binary (no GPU, no window) plus
 `ara-app.headless-silent`, which runs the real `ara --headless --frames 1` and
-fails if stderr carries a `VK[ERROR]` or `VUID` line. Each world case is
+fails if stderr carries a `VK[` (any level, warnings included) or `VUID` line. Each world case is
 registered in `tests/CMakeLists.txt`; running the binary with no argument runs
 all of them, with a name runs just that one (unknown name → exit 2, failure →
 exit 1).
@@ -254,9 +254,9 @@ debug and release already differ on a few silhouette pixels (measured: 71 of
 - `Window` owns GLFW: `glfwInit` happens in `Window::init`, `glfwTerminate` in its
   destructor, and GLFW is never touched by a headless run.
 - Validation layers are enabled by default and a normal run is silent. "Silent"
-  is defined by what is measured: stderr has no line containing `VK[ERROR]` or
-  `VUID` — the `ara-app.headless-silent` ctest case asserts exactly that for
-  `ara --headless --frames 1`.
+  is defined by what is measured: stderr has no line containing `VK[` (any level,
+  warnings included) or `VUID` — the `ara-app.headless-silent` ctest case asserts
+  exactly that for `ara --headless --frames 1`.
 - The swapchain is recreated on resize (and on `OUT_OF_DATE`/`SUBOPTIMAL`), the
   output image is reallocated with it; `renderFinished` is one semaphore per
   swapchain image.
@@ -298,5 +298,8 @@ debug and release already differ on a few silhouette pixels (measured: 71 of
   (Vulkan12 → Vulkan13, with `timelineSemaphore` inside Vulkan12), so
   `createInstance` opts out of that layer for its own process: it sets the
   layer's documented `NO_ENABLE_TIMELINE_SEMAPHORE=1` disable_environment when
-  it is unset. Export the variable yourself to keep the layer (`=0`), or remove
-  the package.
+  it is unset. The implicit-layer loader disables a layer by the **presence** of
+  the variable, not by its value, so exporting it with `=0` does not keep the
+  layer. To use it again (VR/Monado), force it with
+  `VK_INSTANCE_LAYERS=VK_LAYER_MND_enable_timeline_semaphore` or remove the
+  package.
