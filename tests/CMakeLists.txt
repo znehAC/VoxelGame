@@ -35,6 +35,12 @@ set(ara_world_cases
     raycast-hits-terrain
     raycast-misses-sky
     raycast-bounds
+    page-allocates-contiguous
+    page-cleared-on-allocation
+    page-alias-evicts
+    page-hash-slot-independent
+    world-hash-capacity-independent
+    world-hash-one-voxel
 )
 foreach(case IN LISTS ara_world_cases)
     add_test(NAME "ara-world.${case}" COMMAND ara-world-tests "${case}")

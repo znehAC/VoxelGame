@@ -129,31 +129,10 @@ TerrainBounds generateTerrain(BrickMap &map, TerrainParams params) {
 }
 
 u64 terrainHash(const BrickMap &map) {
-    constexpr u64 kOffsetBasis = 1469598103934665603ull;
-    constexpr u64 kPrime = 1099511628211ull;
-
-    u64 hash = kOffsetBasis;
-    const auto feed = [&hash](const void *data, std::size_t bytes) {
-        const auto *bytesData = static_cast<const unsigned char *>(data);
-        for (std::size_t i = 0; i < bytes; ++i) {
-            hash ^= bytesData[i];
-            hash *= kPrime;
-        }
-    };
-
-    for (const u32 word : map.topGridData()) {
-        feed(&word, sizeof word);
-    }
-    for (const u32 word : map.poolData()) {
-        feed(&word, sizeof word);
-    }
-    for (const u32 word : map.occupancyData()) {
-        feed(&word, sizeof word);
-    }
-    for (const BrickHeader &header : map.headerData()) {
-        feed(&header, sizeof header);
-    }
-    return hash;
+    // World hash: page content only, ordered by page coordinate. Independent of
+    // the pool capacity, of where each page is resident and of telemetry fields
+    // such as lastAccessFrame, so two builds of the same world agree (D6/D7).
+    return map.worldHash();
 }
 
 } // namespace ara

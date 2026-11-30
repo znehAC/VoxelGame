@@ -131,9 +131,10 @@ void mortonInverseRoundtrip() {
     }
 }
 
-// 9. The resident-size accounting adds up to kBytesPerBrick.
+// 9. The resident-size accounting adds up to kBytesPerBrick, and a budget is
+//    rounded down to whole pages of 64 bricks.
 void brickBytesAccount() {
-    const std::size_t capacity = 16;
+    const std::size_t capacity = 128; // two whole pages
     const BrickMap map(capacity);
     CHECK(BrickMap::kBytesPerBrick == 1104);
     CHECK(map.poolBytes() == capacity * 1024);
@@ -141,8 +142,15 @@ void brickBytesAccount() {
     CHECK(map.headerBytes() == capacity * 16);
     CHECK(map.poolBytes() + map.occupancyBytes() + map.headerBytes() ==
           capacity * BrickMap::kBytesPerBrick);
-    CHECK(BrickMap::bricksForBudget(std::size_t{1104} * 100) == 100);
+    CHECK(map.capacity() == capacity);
+    CHECK(map.capacityPages() == 2);
+    CHECK(BrickMap::bricksForBudget(std::size_t{1104} * 100) == 64);
+    CHECK(BrickMap::bricksForBudget(std::size_t{1104} * 64) == 64);
+    CHECK(BrickMap::bricksForBudget(std::size_t{1104} * 63) == 0);
     CHECK(BrickMap::bricksForBudget(1103) == 0);
+    // 256 MiB / 1104 B = 243.148 bricks, i.e. 3.799 whole pages = 243.136 bricks.
+    CHECK(BrickMap::bricksForBudget(std::size_t{256} << 20) == 243136);
+    CHECK(BrickMap::bricksForBudget(std::size_t{256} << 20) == 3799 * 64);
     CHECK(sizeof(ara::BrickHeader) == 16);
 }
 
@@ -173,7 +181,7 @@ void voxelPacking() {
 
 // 11. Writing two voxels that share a u32 word keeps both, and occupancy follows.
 void voxelWordAndOccupancy() {
-    BrickMap map(4);
+    BrickMap map(64);
     const BrickIndex index = map.allocate(IVec3{0, 0, 0});
     CHECK(index == 0);
 
@@ -200,10 +208,10 @@ void voxelWordAndOccupancy() {
     CHECK(map.occupancyData()[0] == 0x2u);
 }
 
-// 12. Eviction invalidates through the top grid and leaves the pool alone;
-//     the next allocation is what clears it.
+// 12. Releasing a brick invalidates it through the top grid and leaves the pool
+//     (and the resident page) alone; the next allocation is what clears it.
 void evictionKeepsPoolUntilReuse() {
-    BrickMap map(1);
+    BrickMap map(128);
     const BrickIndex index = map.allocate(IVec3{0, 0, 0});
     CHECK(index == 0);
     PackedVoxel stone;
@@ -238,7 +246,7 @@ void evictionKeepsPoolUntilReuse() {
 // 13. Deferred reveal: a brick being generated is invisible to readers until
 //     revealPending(), but it can be filled meanwhile.
 void deferredReveal() {
-    BrickMap map(2);
+    BrickMap map(64);
     const BrickIndex index = map.beginGeneration(IVec3{0, 0, 0});
     CHECK(index == 0);
     CHECK(map.brickAt(IVec3{0, 0, 0}) == ara::kBrickEmpty);
@@ -253,18 +261,21 @@ void deferredReveal() {
     CHECK(map.voxelAt(IVec3{0, 0, 0}).id() == 2);
 }
 
-// 14. Pool exhaustion fails cleanly; a second allocation in the same slot fails.
+// 14. Pages are the allocation unit: two pages fit 128 bricks, a third page
+//     fails cleanly, and a second allocation of the same brick fails.
 void poolExhaustion() {
-    BrickMap map(1);
-    CHECK(map.allocate(IVec3{0, 0, 0}) != ara::kBrickEmpty);
-    CHECK(map.allocate(IVec3{0, 0, 0}) == ara::kBrickEmpty); // slot taken
-    CHECK(map.allocate(IVec3{8, 0, 0}) == ara::kBrickEmpty); // pool empty
-    CHECK(map.allocatedCount() == 1);
+    BrickMap map(128); // two pages
+    CHECK(map.allocate(IVec3{0, 0, 0}) != ara::kBrickEmpty); // page 0
+    CHECK(map.allocate(IVec3{0, 0, 0}) == ara::kBrickEmpty); // brick taken
+    CHECK(map.allocate(IVec3{1, 0, 0}) != ara::kBrickEmpty); // same page, free brick
+    CHECK(map.allocate(IVec3{8, 0, 0}) != ara::kBrickEmpty); // page 2
+    CHECK(map.allocate(IVec3{16, 0, 0}) == ara::kBrickEmpty); // no page left
+    CHECK(map.allocatedCount() == 3);
 }
 
 // 15. The top grid is a ring: negative and wrapped coordinates alias.
 void topGridRingAliases() {
-    BrickMap map(1);
+    BrickMap map(64);
     const BrickIndex index = map.allocate(IVec3{-1, 0, 0});
     CHECK(index != ara::kBrickEmpty);
     CHECK(map.brickAt(IVec3{ara::kTopGridSize - 1, 0, 0}) == index);
@@ -352,19 +363,21 @@ void terrainRadiusBounds() {
 
 // 19. allocate() refuses a slot a pending (unrevealed) brick already owns.
 void allocatePendingCoord() {
-    BrickMap map(2);
+    BrickMap map(64); // one page
     const BrickIndex first = map.beginGeneration(IVec3{0, 0, 0});
     CHECK(first != ara::kBrickEmpty);
+    CHECK(map.allocatedCount() == 0); // pending is not published
 
     // Without the pending check this would hand out a second pool index for the
     // same slot; the later reveal would orphan the first one.
     CHECK(map.allocate(IVec3{0, 0, 0}) == ara::kBrickEmpty);
-    CHECK(map.allocatedCount() == 1);
+    CHECK(map.allocatedCount() == 0);
 
     map.revealPending();
     CHECK(map.brickAt(IVec3{0, 0, 0}) == first);
+    CHECK(map.allocatedCount() == 1);
     CHECK(map.allocate(IVec3{0, 0, 0}) == ara::kBrickEmpty); // published already
-    CHECK(map.allocate(IVec3{8, 0, 0}) != ara::kBrickEmpty); // a free slot still works
+    CHECK(map.allocate(IVec3{1, 0, 0}) != ara::kBrickEmpty); // same page, free brick
     CHECK(map.allocatedCount() == 2);
 }
 
@@ -476,6 +489,98 @@ void raycastBounds() {
               .hit);
 }
 
+// 25. A page owns 64 contiguous pool slots, in the fixed brick order.
+void pageAllocatesContiguous() {
+    BrickMap map(128);
+    const BrickIndex p0 = map.allocatePage(ara::PageCoord{0, 0, 0});
+    const BrickIndex p1 = map.allocatePage(ara::PageCoord{1, 0, 0});
+    CHECK(p0 == 0);
+    CHECK(p1 == 1);
+    CHECK(map.capacityPages() == 2);
+    CHECK(map.allocate(IVec3{0, 0, 0}) == p0 * 64 + 0);
+    CHECK(map.allocate(IVec3{1, 0, 0}) == p0 * 64 + 1);  // bx = 1
+    CHECK(map.allocate(IVec3{0, 1, 0}) == p0 * 64 + 4);  // by = 1
+    CHECK(map.allocate(IVec3{0, 0, 1}) == p0 * 64 + 16); // bz = 1
+    CHECK(map.allocate(IVec3{4, 0, 0}) == p1 * 64 + 0);  // next page
+}
+
+// 26. Allocating a page clears all 64 bricks; the pool is never handed out dirty.
+void pageClearedOnAllocation() {
+    BrickMap map(128);
+    CHECK(map.allocate(IVec3{0, 0, 0}) != ara::kBrickEmpty);
+    PackedVoxel stone;
+    stone.setId(5);
+    CHECK(map.setVoxel(IVec3{1, 1, 1}, stone));
+    const ara::PageCoord page{0, 0, 0};
+    map.releasePage(page);
+    CHECK(map.brickAt(IVec3{0, 0, 0}) == ara::kBrickEmpty);
+    const BrickIndex slot = map.allocatePage(page);
+    CHECK(slot != ara::kBrickEmpty);
+    CHECK(map.allocate(IVec3{0, 0, 0}) == slot * 64);
+    CHECK(map.voxelAt(IVec3{1, 1, 1}).isAir());
+    CHECK(map.headerData()[slot * 64].solidCount == 0);
+}
+
+// 27. Ring alias: a page coord that wraps onto the same 32³ page-ring cell
+//     evicts the resident page and clears its bricks from the top grid.
+void pageAliasEvicts() {
+    BrickMap map(128);
+    CHECK(map.allocate(IVec3{0, 0, 0}) != ara::kBrickEmpty);
+    PackedVoxel stone;
+    stone.setId(5);
+    CHECK(map.setVoxel(IVec3{1, 1, 1}, stone));
+    CHECK(map.voxelAt(IVec3{1, 1, 1}).id() == 5);
+
+    // Brick 128 -> page (32,0,0), which wraps to page-ring cell 0, like page (0,0,0).
+    CHECK(map.allocate(IVec3{128, 0, 0}) != ara::kBrickEmpty);
+    CHECK(map.voxelAt(IVec3{1, 1, 1}).isAir()); // the old page's content is gone
+    CHECK(map.allocatedCount() == 1);
+    CHECK(map.pagesResident() == 1);
+    CHECK(map.pageSlot(ara::PageCoord{0, 0, 0}) == ara::kBrickEmpty);
+    CHECK(map.pageSlot(ara::PageCoord{32, 0, 0}) != ara::kBrickEmpty);
+}
+
+// 28. A page hash depends on content, not on which pool slot holds it.
+void pageHashSlotIndependent() {
+    BrickMap a(128);
+    BrickMap b(128);
+    const ara::PageCoord pa{0, 0, 0};
+    const ara::PageCoord pb{1, 0, 0};
+    CHECK(a.allocatePage(pa) == 0);
+    CHECK(b.allocatePage(pb) != ara::kBrickEmpty);
+    CHECK(a.allocate(IVec3{0, 0, 0}) != ara::kBrickEmpty);
+    CHECK(b.allocate(IVec3{4, 0, 0}) != ara::kBrickEmpty);
+    PackedVoxel stone;
+    stone.setId(5);
+    CHECK(a.setVoxel(IVec3{2, 3, 4}, stone));
+    CHECK(b.setVoxel(IVec3{34, 3, 4}, stone)); // page (1,0,0) starts at voxel 32
+    CHECK(a.pageHash(pa) == b.pageHash(pb));
+    CHECK(a.pageHash(pa) != a.pageHash(ara::PageCoord{2, 0, 0})); // empty page: zeros
+}
+
+// 29. The world hash is content, not capacity or page slot assignment.
+void worldHashCapacityIndependent() {
+    BrickMap small(4096);
+    BrickMap large(8192);
+    ara::generateTerrain(small, {1, 3});
+    ara::generateTerrain(large, {1, 3});
+    CHECK(small.allocatedCount() > 0);
+    CHECK(small.allocatedCount() == large.allocatedCount());
+    CHECK(ara::terrainHash(small) == ara::terrainHash(large));
+}
+
+// 30. One changed voxel changes the world hash.
+void worldHashOneVoxel() {
+    BrickMap map(4096);
+    ara::generateTerrain(map, {1, 3});
+    const u64 before = ara::terrainHash(map);
+    CHECK(!map.voxelAt(IVec3{0, 1, 0}).isAir());
+    PackedVoxel stone;
+    stone.setId(7);
+    CHECK(map.setVoxel(IVec3{0, 1, 0}, stone));
+    CHECK(ara::terrainHash(map) != before);
+}
+
 struct TestCase {
     const char *name;
     void (*run)();
@@ -508,6 +613,12 @@ constexpr TestCase kTests[] = {
     {"raycast-hits-terrain", raycastHitsTerrain},
     {"raycast-misses-sky", raycastMissesSky},
     {"raycast-bounds", raycastBounds},
+    {"page-allocates-contiguous", pageAllocatesContiguous},
+    {"page-cleared-on-allocation", pageClearedOnAllocation},
+    {"page-alias-evicts", pageAliasEvicts},
+    {"page-hash-slot-independent", pageHashSlotIndependent},
+    {"world-hash-capacity-independent", worldHashCapacityIndependent},
+    {"world-hash-one-voxel", worldHashOneVoxel},
 };
 
 } // namespace

@@ -42,8 +42,11 @@ struct TerrainParams {
 // Returns the inclusive AABB of the bricks actually generated.
 TerrainBounds generateTerrain(BrickMap &map, TerrainParams params);
 
-// Stable 64-bit hash (FNV-1a) of the whole resident state: top grid, pool,
-// occupancy and headers. Equal hashes mean two maps are byte-identical.
+// Stable 64-bit hash (FNV-1a) of the resident world content: for every page
+// with at least one published brick, its coordinate and page hash, in (x,y,z)
+// order. It is independent of the pool capacity and of the page slot, and it
+// deliberately ignores telemetry (lastAccessFrame, reserved) — equal hashes
+// mean the same voxel content in the same world pages.
 u64 terrainHash(const BrickMap &map);
 
 } // namespace ara
