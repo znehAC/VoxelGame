@@ -6,12 +6,13 @@ Practical notes for humans and coding agents. Keep it short and true.
 
 `ara-engine` is a from-scratch Vulkan voxel-engine experiment (project name
 `voxel-engine` in the repo folder). C++23, Vulkan 1.3, Slang shaders.
-Current state is **card #43**: a deterministic terrain is generated on the CPU
-into the sparse brick map (`ara-world`), uploaded to four storage buffers, and a
-compute shader ray-marches the brick top grid at brick resolution into a storage
-image that is blitted to the swapchain. Camera, `--seed`/`--world-radius` and a
-versioned golden capture exist; per-voxel DDA, LOD, physics and gameplay do not
-(#44).
+Current state is **card #44**: a deterministic terrain is generated on the CPU
+into the sparse brick map (`ara-world`) and uploaded to four storage buffers. A
+compute `visibility` pass ray-casts one ray per pixel through bricks and voxels
+into a G-buffer, a second `shade` pass lights it into a storage image that is
+blitted to the swapchain. Camera (driven over MCP), `--seed`/`--world-radius`, a
+CPU `raycastWorld` oracle, `gbuffer.sample` and two versioned golden captures
+exist; LOD/streaming, physics and gameplay do not.
 
 ## Requirements
 
@@ -71,7 +72,7 @@ A frame without a window, written to a PNG (no display needed at all):
 | `--capture PATH.png` | write one frame as a PNG |
 | `--capture-frame N` | which frame to capture, 0-based (default: the last one of the run) |
 | `--seed N` | terrain seed, u32 (default 1). Same seed, same world |
-| `--world-radius N` | world radius in bricks of 8 voxels = 0.4 m (default 64) |
+| `--world-radius N` | world radius in bricks of 8 voxels = 0.4 m, half-open `[0,64]` (default 64); larger values are clamped with a warning |
 | `--no-validation` | do not enable the validation layer |
 | `--log-file PATH` | mirror the log to a file; overrides `ARA_LOG_FILE` |
 
@@ -79,9 +80,9 @@ Exit codes: `0` success (also a run stopped by `SIGTERM`/`SIGINT`, and `--help`)
 `1` init/runtime failure (Vulkan, device, pipeline, readback, PNG), `2` usage
 error (unknown flag, missing value, `--width 0`, `--headless` without `--frames`).
 
-- A headless run advances a **fixed 1/60 s timestep**. The terrain probe does not
-  depend on time (fixed sky, no animated clear colour in the probe), so the
-  captured PNG is reproducible for the default camera/world. It does
+- A headless run advances a **fixed 1/60 s timestep**. The render does not depend
+  on time (fixed light and sky, `.w` of `cameraPos` is not read), so the captured
+  PNG is reproducible for the default camera/world. It does
   not touch GLFW at all: no `glfwInit`, no instance extensions from GLFW, no
   `VK_KHR_swapchain` in the device extensions.
 - A windowed run uses real deltas and FIFO present. `--capture` without
@@ -128,8 +129,10 @@ is dropped up to its newline without buffering, and the server keeps serving.
 
 | Tool | Arguments | Result text |
 |---|---|---|
-| `state.get` | — | `frame`, `sim_time_s`, `wall_time_s`, `fps` (frames / wall time since init), `mode`, `headless`, `validation`, `extent`, `capture_done`, `camera{pos,yaw,pitch}`, `world{bricks_allocated,capacity,seed,radius_bricks}` |
-| `camera.set` | `pos` `[x,y,z]` metres, `yaw`, `pitch` degrees | the camera as stored; `pitch` is clamped to ±89 |
+| `state.get` | — | `frame`, `sim_time_s`, `wall_time_s`, `fps` (frames / wall time since init), `mode`, `headless`, `validation`, `extent`, `capture_done`, `camera{pos,yaw,pitch}`, `world{bricks_allocated,capacity,seed,radius_bricks,bounds{min,max}}` (radius and bounds are the effective ones, after the clamp) |
+| `camera.set` | `pos` `[x,y,z]` metres, `yaw`, `pitch` degrees | the camera as stored; `pitch` is clamped to ±89. Right-handed about `+Y`: yaw 0 looks down `-Z`, `+90` down `-X`. Values are checked after the `f32` cast, so NaN/inf and shapes like `pos` with 2 entries are `-32602` and leave the camera untouched |
+| `raycast` | `origin` `[x,y,z]` metres, `dir` `[dx,dy,dz]` (normalised here, zero/NaN rejected), `max_distance` metres (optional) | `{hit,t,voxel,face,material}` from `ara::raycastWorld` — the CPU oracle for what `visibility.slang` does on the GPU: two-level DDA clipped to the world bounds, `t` euclidean in metres, face `0=+X 1=-X 2=+Y 3=-Y 4=+Z 5=-Z`, `material` the voxel id |
+| `gbuffer.sample` | `x`, `y` pixel of the last rendered frame | `{hit,distance,depth,material,face,normal}` read back from one texel of the G-buffer. This is the only readout outside `capture`; coordinates outside the extent are `-32602` |
 | `run.frames` | `n` (1..1000000), `timeout_ms` (default 10000) | `frame`, `advanced`, `timed_out`; the deadline and the quit flag are checked between frames |
 | `capture` | `path` | `path`, `width`, `height`, `bytes`; same readback + PNG rule as `--capture`, size from the output image |
 | `quit` | — | `{ok:true}`, then a clean shutdown |
@@ -154,18 +157,32 @@ Slang session's first search path is `ARA_ASSET_SHADER_DIR`
 To add a shader: call `add_slang_shader(<name> "assets/shaders/<file>.slang" <entry>)`
 in `src/CMakeLists.txt` and load `<name>.spv` from `ARA_SHADER_DIR`.
 
-Two shaders exist: `terrain_probe.slang` (compute 16x16, what the app binds —
-ray-marches the brick top grid with the camera from the `FrameConstants` UBO and
-flat-shades each brick) and `clear_image.slang` (the phase-1 clear; still built,
-no longer bound).
+The render is two compute passes over the same 16x16 dispatch:
+
+- `visibility.slang` — one ray per pixel from `invViewProj`, the same two-level
+  DDA as `ara::raycastWorld` (brick DDA over the top grid, then voxel
+  Amanatides–Woo; `solidCount == 0` skips a brick). The ray is clipped to
+  `worldMinBrick`/`worldMaxBrick` from the UBO **before** the top grid wraps, so
+  outside the generated region is a miss, never a mirrored hit. Writes four
+  storage images: `R32F` linear view depth, `R32F` euclidean distance,
+  `A2B10G10R10_UNORM` normal (`n*0.5+0.5`, face axis in `A`), `R16_UINT`
+  material; miss writes the sentinel (distance −1) and leaves the others zero.
+- `shade.slang` — reads the G-buffer: miss → procedural sky gradient by
+  direction; hit → position `cameraPos + dir * distance`, one directional light
+  with Lambert + GGX per albedo (1 stone, 2 dirt, 3 grass), Reinhard tone map,
+  written **linear** to the `RGBA16F` output (the capture applies sRGB; never
+  apply it twice).
+
+`clear_image.slang` (the phase-1 clear) is still built but nothing binds it.
 
 ## Layout
 
 ```
 src/main.cpp            entry point: parse args, install signal handlers, init/run/shutdown
 src/app/                Application: init sequence, frame loops (windowed/headless),
-                        one offscreen frame step, compute pass; Camera (position +
-                        yaw/pitch, view/proj); Cli: argument parser;
+                        one offscreen frame step, the two compute passes, the
+                        G-buffers and the per-slot UBO ring; Camera (position +
+                        yaw/pitch, view/proj, RH +Y); Cli: argument parser;
                         Mcp: JSON-RPC stdio server; Json: strict parser/writer
 src/core/               Base.h (types/aliases), Log, Error, Signals (quit flag),
                         Types (glm aliases), Png: 8-bit RGB PNG writer for the capture
@@ -178,7 +195,8 @@ src/slang/              SlangCompiler (runtime compilation, unused for now),
                         ShaderRegistry
 src/world/              ara-world: Voxel (packed u16, 5 cm), Morton, BrickMap
                         (8^3 bricks, 128^3 wrapping top grid, deferred reveal),
-                        Terrain (deterministic heightmap generator + hash).
+                        Terrain (deterministic heightmap generator, bounds, hash),
+                        Raycast (two-level DDA + world bounds — the GPU oracle).
                         No Vulkan/Slang/GLFW, linkable by tests alone
 tests/                  world tests (one ctest case each) + tests/golden/
 cmake/                  CompilerSettings, FetchDependencies, ShaderBuild
@@ -191,7 +209,7 @@ GLFW. Link order matters; keep the dependency direction one-way.
 
 ## Tests
 
-`ctest --preset debug` (or `release`) runs 19 named cases (`ara-world.<case>`)
+`ctest --preset debug` (or `release`) runs 24 named cases (`ara-world.<case>`)
 against the `ara-world-tests` binary — no GPU, no window. Each case is registered
 in `tests/CMakeLists.txt`; running the binary with no argument runs all of them,
 with a name runs just that one (unknown name → exit 2, failure → exit 1).
@@ -200,28 +218,32 @@ To add a case: a function in `tests/world_tests.cpp`, an entry in its `kTests`
 table, and the same name in `ara_world_cases` in `tests/CMakeLists.txt` —
 without the third it runs in the binary but ctest never lists it.
 
-`tests/golden/` holds the #43 reference capture (`terrain_probe_320x240.png`,
-default camera and world) and its SHA-256, with the command that regenerates it
-in `tests/golden/README.md`. The probe is GPU arithmetic, so the hash is exact
-only for the same GPU/driver/preset; a CI check should compare with tolerance.
+`tests/golden/` holds two reference captures — `terrain_default_320x240.png`
+(default camera and world) and `terrain_yaw90_320x240.png` (`camera.set yaw 90
+pitch 0`, which pins the yaw handedness) — each with its SHA-256, and the
+commands that regenerate them in `tests/golden/README.md`. The passes do their
+arithmetic on the GPU, so a hash is exact only for the same GPU/driver/preset;
+debug and release already differ on a few silhouette pixels (measured: 71 of
+76,800, worst channel delta 119). A CI check must compare with tolerance.
 
 ## State of the code — be honest about it
 
 - No physics, no UI, no file formats, no LOD, no gameplay. The world is a
-  deterministic terrain in `BrickMap`; the renderer ray-marches the brick top
-  grid at brick resolution, so what you see is one flat-shaded cube per brick,
-  not voxels. Per-voxel DDA + G-buffer is #44.
+  deterministic terrain in `BrickMap`; the visibility pass ray-marches it per
+  voxel (brick DDA + voxel DDA) into a G-buffer, and the shade pass lights it.
+  There is no reverse-Z (no graphics pipeline yet), no shadows/AO/GI, no
+  jitter/TAA, and the whole world must fit the brick pool (2^18 bricks here).
 - `InputManager` exists but is never instantiated; only GLFW close events are used.
   The camera is moved only through `Application::setCamera` (`camera.set` over
   MCP); there is no mouse/keyboard camera yet.
 - `SlangCompiler::compileFile` compiles shaders at runtime and is **dead code**
   right now; the build-time `slangc` step is what feeds the app.
 - `clear_image.slang` is still compiled but nothing binds it any more; the app
-  loads `terrain_probe.spv`.
-- There are tests (`ctest --preset debug|release`, 19 cases) and a versioned
-  golden, but **no CI** yet. The CLI, the headless run, the PNG capture and the
-  MCP control surface (`--mcp`: `state.get`, `camera.set`, `run.frames`,
-  `capture`, `quit`) exist; `world.edit`, `bench.report`, `log.tail`, JSON logs,
+  loads `visibility.spv` and `shade.spv`.
+- There are tests (`ctest --preset debug|release`, 24 cases) and two versioned
+  goldens, but **no CI** yet. The CLI, the headless run, the PNG capture and the
+  MCP control surface (`--mcp`: `state.get`, `camera.set`, `raycast`,
+  `gbuffer.sample`, `run.frames`, `capture`, `quit`) exist; `world.edit`, `bench.report`, `log.tail`, JSON logs,
   log level filtering and a separate `ara-mcp` binary do not.
 - `Window` owns GLFW: `glfwInit` happens in `Window::init`, `glfwTerminate` in its
   destructor, and GLFW is never touched by a headless run.
