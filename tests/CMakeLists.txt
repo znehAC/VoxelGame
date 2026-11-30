@@ -39,3 +39,10 @@ set(ara_world_cases
 foreach(case IN LISTS ara_world_cases)
     add_test(NAME "ara-world.${case}" COMMAND ara-world-tests "${case}")
 endforeach()
+
+# Card #51: the headless boot is silent under validation — measured as "no
+# VK[ERROR] or VUID line on stderr". Runs the real binary, so any startup VUID
+# fails ctest instead of waiting for a human to read the log.
+add_test(NAME "ara-app.headless-silent"
+         COMMAND ${CMAKE_COMMAND} -DARA_BINARY=$<TARGET_FILE:ara>
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/headless_silent.cmake)

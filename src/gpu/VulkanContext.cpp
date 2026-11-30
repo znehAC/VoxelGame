@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -529,6 +530,21 @@ VkImage VulkanContext::swapchainImage(u32 index) const {
 // ── Instance creation ─────────────────────────────────────────────────
 
 Result<void> VulkanContext::createInstance(bool enableValidation, bool hasWindow) {
+    // Some machines install the Monado implicit layer
+    // (VK_LAYER_MND_enable_timeline_semaphore). It injects a
+    // VkPhysicalDeviceTimelineSemaphoreFeatures struct next to our
+    // VkPhysicalDeviceVulkan12Features chain, and that mix is exactly
+    // VUID-VkDeviceCreateInfo-pNext-02830. The layer exists to give timeline
+    // semaphores to apps that do not ask for them; DeviceFeatures enables
+    // timelineSemaphore inside Vulkan12Features itself, so the layer adds
+    // nothing here. Opt out through the layer's own disable_environment, but
+    // only when the user has not set it: an explicit value keeps control.
+    if (std::getenv("NO_ENABLE_TIMELINE_SEMAPHORE") == nullptr &&
+        setenv("NO_ENABLE_TIMELINE_SEMAPHORE", "1", 0) == 0) {
+        LOG_DEBUG("Opting out of the implicit timeline-semaphore layer (its injected "
+                  "pNext struct duplicates the timelineSemaphore feature)");
+    }
+
     u32 apiVersion;
     vkEnumerateInstanceVersion(&apiVersion);
     LOG_INFO("Vulkan instance version: %u.%u.%u", VK_API_VERSION_MAJOR(apiVersion),

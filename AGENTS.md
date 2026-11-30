@@ -209,10 +209,13 @@ GLFW. Link order matters; keep the dependency direction one-way.
 
 ## Tests
 
-`ctest --preset debug` (or `release`) runs 24 named cases (`ara-world.<case>`)
-against the `ara-world-tests` binary — no GPU, no window. Each case is registered
-in `tests/CMakeLists.txt`; running the binary with no argument runs all of them,
-with a name runs just that one (unknown name → exit 2, failure → exit 1).
+`ctest --preset debug` (or `release`) runs 25 named cases: 24 `ara-world.<case>`
+against the `ara-world-tests` binary (no GPU, no window) plus
+`ara-app.headless-silent`, which runs the real `ara --headless --frames 1` and
+fails if stderr carries a `VK[ERROR]` or `VUID` line. Each world case is
+registered in `tests/CMakeLists.txt`; running the binary with no argument runs
+all of them, with a name runs just that one (unknown name → exit 2, failure →
+exit 1).
 
 To add a case: a function in `tests/world_tests.cpp`, an entry in its `kTests`
 table, and the same name in `ara_world_cases` in `tests/CMakeLists.txt` —
@@ -243,16 +246,17 @@ debug and release already differ on a few silhouette pixels (measured: 71 of
   right now; the build-time `slangc` step is what feeds the app.
 - `clear_image.slang` is still compiled but nothing binds it any more; the app
   loads `visibility.spv` and `shade.spv`.
-- There are tests (`ctest --preset debug|release`, 24 cases) and two versioned
+- There are tests (`ctest --preset debug|release`, 25 cases) and two versioned
   goldens, but **no CI** yet. The CLI, the headless run, the PNG capture and the
   MCP control surface (`--mcp`: `state.get`, `camera.set`, `raycast`,
   `gbuffer.sample`, `run.frames`, `capture`, `quit`) exist; `world.edit`, `bench.report`, `log.tail`, JSON logs,
   log level filtering and a separate `ara-mcp` binary do not.
 - `Window` owns GLFW: `glfwInit` happens in `Window::init`, `glfwTerminate` in its
   destructor, and GLFW is never touched by a headless run.
-- Validation layers are enabled by default and a normal run is silent (no
-  VUIDs). The one exception is this machine's Monado implicit layer — see
-  Gotchas.
+- Validation layers are enabled by default and a normal run is silent. "Silent"
+  is defined by what is measured: stderr has no line containing `VK[ERROR]` or
+  `VUID` — the `ara-app.headless-silent` ctest case asserts exactly that for
+  `ara --headless --frames 1`.
 - The swapchain is recreated on resize (and on `OUT_OF_DATE`/`SUBOPTIMAL`), the
   output image is reallocated with it; `renderFinished` is one semaphore per
   swapchain image.
@@ -286,10 +290,13 @@ debug and release already differ on a few silhouette pixels (measured: 71 of
   (`libslang-glslang-<version>.so`). `cmake/FetchDependencies.cmake` globs it and
   takes the highest version; set `SLANG_GLSLANG_LIB` to override.
 - Scratch builds, logs and one-off scripts go to `~/dev/tmp`, never in the repo.
-- **VUID-VkDeviceCreateInfo-pNext-02830 on this machine** is not ours. Monado
-  installs an implicit layer (`VK_LAYER_MND_enable_timeline_semaphore`,
-  `/usr/share/vulkan/implicit_layer.d`) that injects
+- **VUID-VkDeviceCreateInfo-pNext-02830 on this machine** used to come from the
+  Monado implicit layer (`VK_LAYER_MND_enable_timeline_semaphore`,
+  `/usr/share/vulkan/implicit_layer.d`), which injects
   `VkPhysicalDeviceTimelineSemaphoreFeatures` next to our
-  `VkPhysicalDeviceVulkan12Features` chain. Run with
-  `NO_ENABLE_TIMELINE_SEMAPHORE=1` (or remove the package) to get a clean
-  validation log; the app itself chains a single struct path.
+  `VkPhysicalDeviceVulkan12Features`. The engine's own chain is a single path
+  (Vulkan12 → Vulkan13, with `timelineSemaphore` inside Vulkan12), so
+  `createInstance` opts out of that layer for its own process: it sets the
+  layer's documented `NO_ENABLE_TIMELINE_SEMAPHORE=1` disable_environment when
+  it is unset. Export the variable yourself to keep the layer (`=0`), or remove
+  the package.

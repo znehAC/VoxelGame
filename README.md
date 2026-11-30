@@ -69,9 +69,11 @@ SIGPIPE (141). Message shapes and the full tool list are in
 
 ### Tests
 
-`ctest --preset debug` (or `release`) runs 24 named cases against `ara-world` —
-no GPU, no window. `tests/golden/` holds two versioned reference captures (default
-camera and `yaw 90`) with their SHA-256 and the commands that regenerate them.
+`ctest --preset debug` (or `release`) runs 25 named cases: 24 world cases against
+`ara-world` (no GPU, no window) plus `ara-app.headless-silent`, which boots the
+real binary once and fails on any `VK[ERROR]`/`VUID` line. `tests/golden/` holds
+two versioned reference captures (default camera and `yaw 90`) with their SHA-256
+and the commands that regenerate them.
 
 ## Where things are
 
