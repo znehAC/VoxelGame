@@ -30,6 +30,8 @@ const char *errorString(ErrorCode code) {
         return "Out of page pool memory";
     case ErrorCode::WorldDoesNotFit:
         return "World does not fit the page pool";
+    case ErrorCode::InvariantViolation:
+        return "Internal invariant violation";
     case ErrorCode::ReadbackFailed:
         return "GPU readback failed";
     case ErrorCode::CaptureFailed:

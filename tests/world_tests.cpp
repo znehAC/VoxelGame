@@ -1058,6 +1058,111 @@ void editBatchTwoPagesNoAlias() {
     CHECK(replayed.voxelAt(IVec3{36, 2, 2}).id() == 7);
 }
 
+// 47. A Generation alias that would discard revealed terrain is refused even
+//     when the target brick's wrapped top-grid slot is already published by the
+//     page the ring aliases. findBrickForWrite() resolves through the wrapped
+//     128³ grid, so a plan that trusts it as-is skips the D11 check and the
+//     commit evicts the page with its terrain (regression from G).
+void editGenerationAliasRefusesContent() {
+    BrickMap live(256); // four pages
+    MemorySink sink;
+    ara::Edits edits(live, &sink);
+    const std::array<ara::VoxelEdit, 1> seed{ara::VoxelEdit{1, 1, 1, 5}}; // page 0, brick (0,0,0)
+    CHECK(edits.apply(seed, ara::EditOrigin::Edit).has_value());
+    CHECK(live.voxelAt(IVec3{1, 1, 1}).id() == 5);
+    const u64 before = ara::terrainHash(live);
+    const std::size_t pagesBefore = live.pagesResident();
+    const std::size_t bricksBefore = live.allocatedCount();
+
+    // (1025,1,1) is brick (128,0,0), page (32,0,0): the same ring cell AND the
+    // same wrapped top-grid slot (x=0) as brick (0,0,0), which page 0 published.
+    // On 9879223 the plan read the wrapped slot as "already there", skipped the
+    // reservation and the D11 check, and the commit evicted page 0.
+    const std::array<ara::VoxelEdit, 1> occupiedSlot{ara::VoxelEdit{1025, 1, 1, 9}};
+    const auto refused = edits.apply(occupiedSlot, ara::EditOrigin::Generation);
+    CHECK(!refused.has_value());
+    if (!refused) {
+        CHECK(refused.error() == ErrorCode::WorldDoesNotFit);
+    }
+    CHECK(live.contentEvictions() == 0);
+    CHECK(live.pagesResident() == pagesBefore);
+    CHECK(live.allocatedCount() == bricksBefore);
+    CHECK(live.voxelAt(IVec3{1, 1, 1}).id() == 5); // revealed terrain survived
+    CHECK(ara::terrainHash(live) == before);
+    CHECK(edits.dirtyPages().empty());
+
+    // Control: the same alias when the target brick's wrapped slot is empty
+    // (brick (129,0,0), slot x=1) must also refuse — it already did on 9879223;
+    // the fix must not disturb it.
+    const std::array<ara::VoxelEdit, 1> emptySlot{ara::VoxelEdit{1032, 1, 1, 9}};
+    const auto controlRefused = edits.apply(emptySlot, ara::EditOrigin::Generation);
+    CHECK(!controlRefused.has_value());
+    if (!controlRefused) {
+        CHECK(controlRefused.error() == ErrorCode::WorldDoesNotFit);
+    }
+    CHECK(live.contentEvictions() == 0);
+    CHECK(ara::terrainHash(live) == before);
+}
+
+// 48. A batch that cycles one ring cell through more pages than the pool holds
+//     free still fits: a page the plan evicted and then re-allocated is not
+//     counted twice, and its second eviction hands the slot back. On 9879223
+//     the stale `m_evicted` entry made the plan report OutOfMemory for a batch
+//     that fits (the slice-2 multi-page world.edit).
+void editBatchReusesRingCellPages() {
+    BrickMap live(256); // four pages, one free after the seed
+    MemorySink sink;
+    ara::Edits edits(live, &sink);
+    const std::array<ara::VoxelEdit, 3> seed{ara::VoxelEdit{1, 1, 1, 5},   // page 0, ring cell 0
+                                             ara::VoxelEdit{33, 1, 1, 5},  // page 1, ring cell 1
+                                             ara::VoxelEdit{65, 1, 1, 5}}; // page 2, ring cell 2
+    CHECK(edits.apply(seed, ara::EditOrigin::Edit).has_value());
+    CHECK(live.pagesResident() == 3);
+    CHECK(live.freePageCount() == 1);
+
+    // Six bricks over pages 32 / 0 / 64 / 0 / 32 / 64 — all ring cell x=0, the
+    // cell page 0 already holds. Only one of the three can be resident at once.
+    const std::array<ara::VoxelEdit, 6> batch{
+        ara::VoxelEdit{1032, 1, 1, 7}, ara::VoxelEdit{16, 1, 1, 8},
+        ara::VoxelEdit{2056, 1, 1, 9}, ara::VoxelEdit{24, 1, 1, 8},
+        ara::VoxelEdit{1040, 1, 1, 7}, ara::VoxelEdit{2064, 1, 1, 9}};
+    const auto batched = edits.apply(batch, ara::EditOrigin::Edit);
+    CHECK(batched.has_value()); // red on 9879223: OutOfMemory
+
+    // Only the page resident at commit (64) is written and dirty; the pages the
+    // ring moved away from are gone from the store.
+    CHECK(live.pagesResident() == 3);
+    CHECK(live.freePageCount() == 1);
+    CHECK(live.contentEvictions() == 1); // page 0 held revealed terrain
+    CHECK(live.voxelAt(IVec3{2056, 1, 1}).id() == 9);
+    CHECK(live.voxelAt(IVec3{2064, 1, 1}).id() == 9);
+    CHECK(edits.dirtyPages().size() == 1);
+    if (edits.dirtyPages().size() == 1) {
+        CHECK(edits.dirtyPages()[0].x == 64);
+    }
+
+    // The same blocks replayed over the seed land on the same content.
+    BrickMap replayed(256);
+    CHECK(ara::replayJournal(replayed, 1, 0, sink.allRecords).has_value());
+    CHECK(ara::terrainHash(replayed) == ara::terrainHash(live));
+    CHECK(replayed.voxelAt(IVec3{2056, 1, 1}).id() == 9);
+    CHECK(replayed.voxelAt(IVec3{2064, 1, 1}).id() == 9);
+}
+
+// 49. Phase 3 must not write out of the pool when the plan and the commit
+//     disagree: a release build has no assert, so an unresolved index is a
+//     runtime error (InvariantViolation) instead of writeLocal(kBrickEmpty).
+void editRuntimeGuardRejectsUnresolved() {
+    // The seam the commit calls before every writeLocal(): a real pool index
+    // passes, kBrickEmpty is refused with a visible error code.
+    CHECK(ara::edit_detail::requireResolvedIndex(BrickIndex{0}).has_value());
+    const auto unresolved = ara::edit_detail::requireResolvedIndex(ara::kBrickEmpty);
+    CHECK(!unresolved.has_value());
+    if (!unresolved) {
+        CHECK(unresolved.error() == ErrorCode::InvariantViolation);
+    }
+}
+
 struct TestCase {
     const char *name;
     void (*run)();
@@ -1112,6 +1217,9 @@ constexpr TestCase kTests[] = {
     {"edit-alias-succeeds-after-failed-edit", editAliasSucceedsAfterFailedEdit},
     {"edit-batch-alias-writes-to-owner", editBatchAliasWritesToOwner},
     {"edit-batch-two-pages-no-alias", editBatchTwoPagesNoAlias},
+    {"edit-generation-alias-refuses-content", editGenerationAliasRefusesContent},
+    {"edit-batch-reuses-ring-cell-pages", editBatchReusesRingCellPages},
+    {"edit-runtime-guard-rejects-unresolved", editRuntimeGuardRejectsUnresolved},
 };
 
 } // namespace

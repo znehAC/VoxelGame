@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cassert>
 #include <map>
 #include <optional>
 #include <set>
@@ -44,6 +43,16 @@ class ResidencyPlan {
         if (m_evicted.contains(page) || m_added.contains(page)) {
             return false;
         }
+        // findBrickForWrite() resolves through the wrapped 128³ top grid, so a
+        // brick of a *different* page aliasing this ring cell would read as
+        // "already there". Trust the lookup only when the ring cell is held by
+        // this page at commit time: otherwise ensureBrickForWrite() alias-evicts
+        // the cell's page first (D8), so this brick does not exist yet and the
+        // reservation must run the D11 content check.
+        const std::optional<PageCoord> occupant = ringOccupant(BrickMap::ringCellIndex(page));
+        if (!occupant.has_value() || !(*occupant == page)) {
+            return false;
+        }
         return m_world.findBrickForWrite(coord) != kBrickEmpty;
     }
 
@@ -70,6 +79,7 @@ class ResidencyPlan {
             }
             --m_freeSlots;
             m_added.insert(page);
+            m_evicted.erase(page); // re-allocated: the page is resident again
             m_ring[cell] = page;
         }
         m_reserved.push_back(coord);
@@ -106,9 +116,11 @@ class ResidencyPlan {
     }
 
     // Mirror BrickMap::evictPage(): the page leaves residency, its slot returns
-    // to the pool and its ring cell is cleared.
+    // to the pool and its ring cell is cleared. A page the plan evicted and then
+    // re-allocated is live again, so its second eviction must hand the slot back
+    // instead of early-returning on the stale `m_evicted` entry.
     void evict(PageCoord page) {
-        if (m_evicted.contains(page)) {
+        if (m_evicted.contains(page) && !m_added.contains(page)) {
             return;
         }
         m_added.erase(page);
@@ -126,6 +138,17 @@ class ResidencyPlan {
 };
 
 } // namespace
+
+namespace edit_detail {
+
+Result<void> requireResolvedIndex(BrickIndex index) noexcept {
+    if (index == kBrickEmpty) {
+        return std::unexpected(ErrorCode::InvariantViolation);
+    }
+    return {};
+}
+
+} // namespace edit_detail
 
 Edits::Edits(BrickMap &world, JournalSink *sink) : m_world(world), m_sink(sink) {}
 
@@ -216,7 +239,9 @@ Result<void> Edits::apply(std::span<const VoxelEdit> batch, EditOrigin origin) {
         }
         if (index == kBrickEmpty) {
             index = m_world.ensureBrickForWrite(coord);
-            assert(index != kBrickEmpty); // phase 1 proved a slot is available
+            if (auto resolved = edit_detail::requireResolvedIndex(index); !resolved) {
+                return resolved;
+            }
             touched.push_back(TouchedBrick{coord, index});
         }
     }
@@ -237,7 +262,9 @@ Result<void> Edits::apply(std::span<const VoxelEdit> batch, EditOrigin origin) {
         // lands on the page that owns the coordinate at commit time, never on
         // an index derived before an eviction.
         const BrickIndex index = m_world.ensureBrickForWrite(coord);
-        assert(index != kBrickEmpty); // a resident page always yields its brick
+        if (auto resolved = edit_detail::requireResolvedIndex(index); !resolved) {
+            return resolved;
+        }
         const std::array<i32, 3> local{voxelLocalInBrick(edit.x), voxelLocalInBrick(edit.y),
                                        voxelLocalInBrick(edit.z)};
         m_world.writeLocal(index, IVec3{local[0], local[1], local[2]}, PackedVoxel{edit.voxel});

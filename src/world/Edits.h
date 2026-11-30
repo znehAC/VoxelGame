@@ -50,6 +50,17 @@ enum class EditOrigin {
     Edit,
 };
 
+namespace edit_detail {
+
+// Runtime guard for phase 3. Phase 1 proves every brick of the batch can be
+// resolved, so a kBrickEmpty index here is an internal invariant violation, not
+// a user error. It is checked at runtime instead of assert() because a release
+// build drops the assert and writeLocal(kBrickEmpty, ...) would land out of the
+// pool. Exposed so the invariant test can drive it directly.
+[[nodiscard]] Result<void> requireResolvedIndex(BrickIndex index) noexcept;
+
+} // namespace edit_detail
+
 class Edits {
   public:
     // `sink` may be nullptr for Generation only; Origin::Edit without a sink is

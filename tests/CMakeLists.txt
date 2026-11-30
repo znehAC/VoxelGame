@@ -57,6 +57,9 @@ set(ara_world_cases
     edit-alias-succeeds-after-failed-edit
     edit-batch-alias-writes-to-owner
     edit-batch-two-pages-no-alias
+    edit-generation-alias-refuses-content
+    edit-batch-reuses-ring-cell-pages
+    edit-runtime-guard-rejects-unresolved
 )
 foreach(case IN LISTS ara_world_cases)
     add_test(NAME "ara-world.${case}" COMMAND ara-world-tests "${case}")

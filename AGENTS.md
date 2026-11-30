@@ -214,7 +214,7 @@ GLFW. Link order matters; keep the dependency direction one-way.
 
 ## Tests
 
-`ctest --preset debug` (or `release`) runs 47 named cases: 46 `ara-world.<case>`
+`ctest --preset debug` (or `release`) runs 50 named cases: 49 `ara-world.<case>`
 against the `ara-world-tests` binary (no GPU, no window) plus
 `ara-app.headless-silent`, which runs the real `ara --headless --frames 1` and
 fails if stderr carries a `VK[` (any level, warnings included) or `VUID` line. Each world case is
@@ -265,7 +265,11 @@ debug and release already differ on a few silhouette pixels (measured: 71 of
   `decode` live in `src/world/Journal`; the file sink belongs to `src/platform/`
   and does not exist yet. `src/world/` owns the mapping from world coordinates
   to the 128^3-page residence ring; nothing outside it sees a page or the wrap,
-  and only `Origin::Edit` may discard a page (D8) without failing.
+  and only `Origin::Edit` may discard a page (D8) without failing. Before every
+  write the resolved pool index is re-checked at runtime
+  (`edit_detail::requireResolvedIndex`); an unresolved index returns
+  `InvariantViolation` instead of writing out of the pool — the plan makes that
+  path unreachable, so it is a release-safe guard, not a user error.
 - `InputManager` exists but is never instantiated; only GLFW close events are used.
   The camera is moved only through `Application::setCamera` (`camera.set` over
   MCP); there is no mouse/keyboard camera yet.
@@ -273,7 +277,7 @@ debug and release already differ on a few silhouette pixels (measured: 71 of
   right now; the build-time `slangc` step is what feeds the app.
 - `clear_image.slang` is still compiled but nothing binds it any more; the app
   loads `visibility.spv` and `shade.spv`.
-- There are tests (`ctest --preset debug|release`, 47 cases) and two versioned
+- There are tests (`ctest --preset debug|release`, 50 cases) and two versioned
   goldens, but **no CI** yet. The CLI, the headless run, the PNG capture and the
   MCP control surface (`--mcp`: `state.get`, `camera.set`, `raycast`,
   `gbuffer.sample`, `run.frames`, `capture`, `quit`) exist; `world.edit`, `bench.report`, `log.tail`, JSON logs,

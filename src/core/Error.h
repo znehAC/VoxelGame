@@ -33,6 +33,12 @@ enum class ErrorCode : u32 {
     // evicted already-revealed terrain: the boot fails instead of losing world
     // content silently (spec D11).
     WorldDoesNotFit,
+    // Phase 3 of world::Edits could not resolve a brick its plan had proven
+    // reservable: an internal invariant was violated (a bug). Returned at
+    // runtime rather than assert()ing so release never writes out of the pool;
+    // the store and, for Origin::Edit, the journal may be partially committed
+    // when it fires.
+    InvariantViolation,
     // A SIGTERM/SIGINT landed while a blocking wait was in progress: the caller
     // must leave the loop and shut down normally (this is not a failure).
     QuitRequested,
