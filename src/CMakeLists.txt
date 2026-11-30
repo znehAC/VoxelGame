@@ -21,6 +21,7 @@ target_link_libraries(ara-core PRIVATE
 # ── World library (brick map, voxel format — CPU only) ─────────────────
 add_library(ara-world STATIC
     world/BrickMap.cpp
+    world/Terrain.cpp
 )
 target_include_directories(ara-world PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -125,6 +126,7 @@ target_link_libraries(ara-app PUBLIC
     ara-platform
     ara-gpu
     ara-slang
+    ara-world
 )
 target_link_libraries(ara-app PRIVATE
     ara-flags
@@ -132,6 +134,7 @@ target_link_libraries(ara-app PRIVATE
 
 # ── Pre-compile Slang shaders to SPIR-V ───────────────────────────────
 add_slang_shader(clear_image "assets/shaders/clear_image.slang" "main")
+add_slang_shader(terrain_probe "assets/shaders/terrain_probe.slang" "main")
 
 # ── Executable ─────────────────────────────────────────────────────────
 add_executable(ara
@@ -142,5 +145,6 @@ target_link_libraries(ara PRIVATE
     ara-flags
 )
 # Ensure SPIR-V is built before the executable runs
-add_dependencies(ara clear_image_spv_target)
+add_dependencies(ara clear_image_spv_target terrain_probe_spv_target)
 add_custom_target(clear_image_spv_target DEPENDS ${clear_image_SPV})
+add_custom_target(terrain_probe_spv_target DEPENDS ${terrain_probe_SPV})

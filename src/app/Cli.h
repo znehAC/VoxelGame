@@ -24,6 +24,10 @@ struct CliOptions {
     bool captureFrameSet = false;
     u64 captureFrame = 0; // index of the frame to capture (0-based)
 
+    // World generation (card #43). Fixed defaults: same seed, same terrain.
+    u32 worldSeed = 1;
+    i32 worldRadiusBricks = 64;
+
     const char *logFile = nullptr; // nullptr = no --log-file flag
 };
 

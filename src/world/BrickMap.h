@@ -21,7 +21,12 @@ namespace ara {
 
 // Per-brick metadata, 16 B, uploaded as-is next to the pool and occupancy.
 struct BrickHeader {
-    u32 worldCoordPacked{0}; // 9+9+9 brick coordinate, 3 bits LOD
+    // Brick coordinate packed as 9 bits per axis plus 3 bits of LOD. The axes are
+    // unsigned by design: only the low 9 bits survive, so a negative brick
+    // coordinate reads back as its 0..511 equivalent (brick -1 -> 511) and the
+    // top grid, not this field, is what resolves the wrapping ring. Nothing
+    // consumes it on the GPU yet; whoever does must treat x/y/z as unsigned.
+    u32 worldCoordPacked{0};
     u32 lastAccessFrame{0};
     u32 solidCount{0};
     u32 reserved{0};

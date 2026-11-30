@@ -1,9 +1,10 @@
-// ara-engine: application implementation (Phase 1: clear screen via compute)
+// ara-engine: application implementation (compute terrain probe into a storage image)
 
 #include "app/Application.h"
 #include "core/Log.h"
 #include "core/Png.h"
 #include "core/Signals.h"
+#include "gpu/Buffer.h"
 #include "gpu/DescriptorManager.h"
 #include "gpu/ImageReadback.h"
 #include "gpu/Texture.h"
@@ -12,7 +13,10 @@
 #include "platform/Window.h"
 #include "slang/ShaderRegistry.h"
 #include "slang/SlangCompiler.h"
+#include "world/BrickMap.h"
+#include "world/Terrain.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -40,7 +44,7 @@ const char *modeName(RunMode mode) {
 Result<void> Application::init(const ApplicationConfig &config) {
     m_config = config;
 
-    LOG_INFO("=== Ara Engine Phase 1: Clear Screen (%s) ===", modeName(m_config.mode));
+    LOG_INFO("=== Ara Engine: Terrain Probe (%s) ===", modeName(m_config.mode));
 
     if (!m_config.headless()) {
         auto r = initWindow();
@@ -54,6 +58,9 @@ Result<void> Application::init(const ApplicationConfig &config) {
     if (!r)
         return r;
     r = initOutputImage();
+    if (!r)
+        return r;
+    r = initWorld();
     if (!r)
         return r;
     r = initPipeline();
@@ -91,6 +98,15 @@ void Application::shutdown() {
     m_computeLayout = VK_NULL_HANDLE;
     m_descLayout = VK_NULL_HANDLE;
     m_descriptorSet = VK_NULL_HANDLE;
+    // Buffers go before the VMA allocator, which dies with m_vulkan.reset():
+    // their destructors have to call vmaDestroyBuffer while it still exists.
+    m_frameConstantsData = nullptr;
+    m_frameConstants.reset();
+    m_worldHeaders.reset();
+    m_worldOccupancy.reset();
+    m_worldPool.reset();
+    m_worldTopGrid.reset();
+    m_world.reset();
     m_outputImage.reset();
     m_readback.reset();
     m_registry.reset();
@@ -140,16 +156,116 @@ Result<void> Application::initOutputImage() {
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, "Output Storage Image");
 }
 
+Result<void> Application::initWorld() {
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(m_vulkan->physicalDevice(), &properties);
+
+    // 256 MiB of resident bricks (pool + occupancy + headers at 1104 B each),
+    // clamped by the largest range a single storage buffer may describe.
+    std::size_t budget = std::size_t{256} << 20;
+    if (budget > properties.limits.maxStorageBufferRange) {
+        LOG_WARN("maxStorageBufferRange is %u bytes; shrinking the world budget",
+                 properties.limits.maxStorageBufferRange);
+        budget = properties.limits.maxStorageBufferRange;
+    }
+
+    m_world = std::make_unique<ara::BrickMap>(ara::BrickMap::bricksForBudget(budget));
+    ara::generateTerrain(*m_world, {m_config.worldSeed, m_config.worldRadiusBricks});
+
+    LOG_INFO("World: seed %u, radius %d bricks, %zu/%zu bricks resident", m_config.worldSeed,
+             m_config.worldRadiusBricks, m_world->allocatedCount(), m_world->capacity());
+    if (m_world->allocatedCount() == m_world->capacity()) {
+        LOG_WARN("The brick pool is full: the requested radius did not fit the budget");
+    }
+
+    auto r = uploadWorldBuffer(m_worldTopGrid, m_world->topGridData().data(),
+                               m_world->topGridData().size_bytes(), "world top grid");
+    if (!r)
+        return r;
+    r = uploadWorldBuffer(m_worldPool, m_world->poolData().data(), m_world->poolData().size_bytes(),
+                          "world pool");
+    if (!r)
+        return r;
+    r = uploadWorldBuffer(m_worldOccupancy, m_world->occupancyData().data(),
+                          m_world->occupancyData().size_bytes(), "world occupancy");
+    if (!r)
+        return r;
+    r = uploadWorldBuffer(m_worldHeaders, m_world->headerData().data(),
+                          m_world->headerData().size_bytes(), "world headers");
+    if (!r)
+        return r;
+
+    m_frameConstants = std::make_unique<Buffer>();
+    auto created = m_frameConstants->create(
+        m_vulkan->vmaAllocator(), sizeof(FrameConstants), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+        VMA_MEMORY_USAGE_AUTO,
+        VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+        "frame constants");
+    if (!created)
+        return created;
+    m_frameConstantsData = static_cast<FrameConstants *>(m_frameConstants->map());
+    if (m_frameConstantsData == nullptr) {
+        LOG_ERROR("Could not map the frame constants buffer");
+        return std::unexpected(ErrorCode::VulkanInitFailed);
+    }
+    return {};
+}
+
+Result<void> Application::uploadWorldBuffer(std::unique_ptr<Buffer> &destination, const void *data,
+                                            std::size_t bytes, const char *name) {
+    if (bytes == 0 || data == nullptr) {
+        LOG_ERROR("Refusing to upload an empty buffer (%s)", name);
+        return std::unexpected(ErrorCode::InvalidArgument);
+    }
+
+    VmaAllocator allocator = m_vulkan->vmaAllocator();
+    const auto size = static_cast<VkDeviceSize>(bytes);
+
+    destination = std::make_unique<Buffer>();
+    auto created = destination->create(
+        allocator, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VMA_MEMORY_USAGE_AUTO, 0, name);
+    if (!created)
+        return created;
+
+    // Staging buffer for the one copy; it is destroyed as soon as the submit
+    // has been fenced, so the peak host-visible cost is one world buffer at a time.
+    Buffer staging;
+    auto staged =
+        staging.create(allocator, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_AUTO,
+                       VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT, "world staging");
+    if (!staged)
+        return staged;
+    void *mapped = staging.map();
+    if (mapped == nullptr) {
+        LOG_ERROR("Could not map the staging buffer for %s", name);
+        return std::unexpected(ErrorCode::OutOfGPUMemory);
+    }
+    std::memcpy(mapped, data, bytes);
+    staging.flush(0, size);
+
+    auto submitted = m_vulkan->submitOneShot([&](VkCommandBuffer cmd) {
+        VkBufferCopy copy{};
+        copy.size = size;
+        vkCmdCopyBuffer(cmd, staging.buffer(), destination->buffer(), 1, &copy);
+    });
+    staging.destroy();
+    if (!submitted) {
+        LOG_ERROR("Uploading %s to the GPU failed: %s", name, errorString(submitted.error()));
+    }
+    return submitted;
+}
+
 Result<void> Application::initPipeline() {
     VkDevice device = m_vulkan->device();
 
     // Load pre-compiled SPIR-V (built by slangc at CMake time; path baked in
     // at configure time so the app runs from any working directory)
     const std::filesystem::path shaderPath =
-        std::filesystem::path(ARA_SHADER_DIR) / "clear_image.spv";
+        std::filesystem::path(ARA_SHADER_DIR) / "terrain_probe.spv";
     std::vector<u32> spv = SlangCompiler::loadSpirvFromFile(shaderPath.string());
     if (spv.empty()) {
-        LOG_ERROR("Failed to load clear_image.spv");
+        LOG_ERROR("Failed to load terrain_probe.spv");
         return std::unexpected(ErrorCode::ShaderNotFound);
     }
 
@@ -179,8 +295,8 @@ Result<void> Application::initPipeline() {
         return std::unexpected(pipeResult.error());
     m_computePipeline = *pipeResult;
 
-    // Allocate + write descriptor set (points at output image)
-    m_descriptorSet = m_descriptors->allocateSet(m_descLayout, m_outputImage->imageView());
+    // Allocate + write descriptor set (output image, frame constants, world)
+    m_descriptorSet = m_descriptors->allocateSet(m_descLayout, computeBindings());
 
     LOG_INFO("Compute pipeline initialized");
     return {};
@@ -380,7 +496,7 @@ Result<void> Application::rebuildOutputImage() {
         return result;
 
     m_descriptors->resetPool();
-    m_descriptorSet = m_descriptors->allocateSet(m_descLayout, m_outputImage->imageView());
+    m_descriptorSet = m_descriptors->allocateSet(m_descLayout, computeBindings());
     return {};
 }
 
@@ -402,7 +518,8 @@ void Application::recordCompute(VkCommandBuffer cmd) {
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_computeLayout, 0, 1,
                             &m_descriptorSet, 0, nullptr);
 
-    // Animated clear color
+    // Animated clear color (the terrain probe keeps it for the sky-less debug
+    // shaders; the probe itself paints a fixed sky so a capture is time-independent)
     float t = static_cast<float>(m_time);
     float clearColor[4] = {
         0.5f + 0.5f * std::sin(t * 0.7f),
@@ -410,6 +527,7 @@ void Application::recordCompute(VkCommandBuffer cmd) {
         0.6f + 0.4f * std::sin(t * 0.9f + 2.0f),
         1.0f,
     };
+    writeFrameConstants(clearColor);
     vkCmdPushConstants(cmd, m_computeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(clearColor),
                        clearColor);
 
@@ -502,6 +620,51 @@ Result<void> Application::captureOutputImage(const std::string &path) {
 }
 
 // ── Read-only state ───────────────────────────────────────────────────
+
+void Application::setCamera(const Vec3 &position, f32 yawDegrees, f32 pitchDegrees) {
+    m_camera.position = position;
+    m_camera.yaw = yawDegrees;
+    // Straight up/down would make the view basis degenerate (lookAt's up vector
+    // is +Y), so the pitch stops just short of the poles.
+    m_camera.pitch = std::clamp(pitchDegrees, -89.0f, 89.0f);
+}
+
+std::size_t Application::worldBricksAllocated() const {
+    return m_world ? m_world->allocatedCount() : 0;
+}
+
+std::size_t Application::worldBrickCapacity() const { return m_world ? m_world->capacity() : 0; }
+
+ComputeBindings Application::computeBindings() const {
+    ComputeBindings bindings;
+    bindings.outputImage = m_outputImage->imageView();
+    bindings.frameConstants = m_frameConstants->buffer();
+    bindings.topGrid = m_worldTopGrid->buffer();
+    bindings.pool = m_worldPool->buffer();
+    bindings.occupancy = m_worldOccupancy->buffer();
+    bindings.headers = m_worldHeaders->buffer();
+    return bindings;
+}
+
+void Application::writeFrameConstants(const float clearColor[4]) {
+    if (m_frameConstantsData == nullptr) {
+        return;
+    }
+
+    const VkExtent2D extent = m_outputImage->extent();
+    const f32 aspect =
+        extent.height > 0 ? static_cast<f32>(extent.width) / static_cast<f32>(extent.height) : 1.0f;
+
+    FrameConstants constants{};
+    constants.view = m_camera.view();
+    constants.proj = m_camera.proj(aspect);
+    constants.invViewProj = glm::inverse(constants.proj * constants.view);
+    constants.cameraPos = Vec4{m_camera.position, static_cast<f32>(m_time)};
+    constants.clearColor = Vec4{clearColor[0], clearColor[1], clearColor[2], clearColor[3]};
+
+    std::memcpy(m_frameConstantsData, &constants, sizeof constants);
+    m_frameConstants->flush(0, sizeof constants);
+}
 
 f64 Application::wallTimeSeconds() const {
     if (m_wallStart == std::chrono::steady_clock::time_point{}) {

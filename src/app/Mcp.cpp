@@ -15,6 +15,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -112,14 +113,54 @@ Value requiredList(std::initializer_list<const char *> names) {
     return list;
 }
 
+// `camera` as both state.get and camera.set report it: metres and degrees, so an
+// agent reads and writes the same numbers.
+Value cameraJson(const ara::Camera &camera) {
+    Value position = Value::makeArray();
+    position.array.push_back(Value::makeNumber(formatDouble(camera.position.x, 4)));
+    position.array.push_back(Value::makeNumber(formatDouble(camera.position.y, 4)));
+    position.array.push_back(Value::makeNumber(formatDouble(camera.position.z, 4)));
+
+    Value object = Value::makeObject();
+    object.object.emplace_back("pos", std::move(position));
+    object.object.emplace_back("yaw", Value::makeNumber(formatDouble(camera.yaw, 3)));
+    object.object.emplace_back("pitch", Value::makeNumber(formatDouble(camera.pitch, 3)));
+    return object;
+}
+
 Value toolsList() {
     Value tools = Value::makeArray();
 
     Value empty = Value::makeObject();
     tools.array.push_back(toolSchema("state.get",
-                                     "Frame counter, simulated and wall time, "
-                                     "fps, extent and capture state.",
+                                     "Frame counter, simulated and wall time, fps, extent, "
+                                     "capture state, camera and world stats.",
                                      empty, requiredList({})));
+
+    Value cameraSetProperties = Value::makeObject();
+    Value posProperty = Value::makeObject();
+    posProperty.object.emplace_back("type", Value::makeString("array"));
+    Value posItem = Value::makeObject();
+    posItem.object.emplace_back("type", Value::makeString("number"));
+    posProperty.object.emplace_back("items", std::move(posItem));
+    posProperty.object.emplace_back("minItems", makeNumber(static_cast<i64>(3)));
+    posProperty.object.emplace_back("maxItems", makeNumber(static_cast<i64>(3)));
+    cameraSetProperties.object.emplace_back("pos", std::move(posProperty));
+    Value yawProperty = Value::makeObject();
+    yawProperty.object.emplace_back("type", Value::makeString("number"));
+    yawProperty.object.emplace_back("description",
+                                    Value::makeString("degrees around +Y; 0 looks down -Z"));
+    cameraSetProperties.object.emplace_back("yaw", std::move(yawProperty));
+    Value pitchProperty = Value::makeObject();
+    pitchProperty.object.emplace_back("type", Value::makeString("number"));
+    pitchProperty.object.emplace_back(
+        "description", Value::makeString("degrees around +X, positive looks up (clamped to 89)"));
+    cameraSetProperties.object.emplace_back("pitch", std::move(pitchProperty));
+    tools.array.push_back(
+        toolSchema("camera.set",
+                   "Place the camera immediately (metres, degrees). Deterministic: this is how "
+                   "an agent frames a golden capture.",
+                   std::move(cameraSetProperties), requiredList({"pos", "yaw", "pitch"})));
 
     Value runProperties = Value::makeObject();
     Value nProperty = Value::makeObject();
@@ -167,6 +208,7 @@ class Session {
     std::string handleRequest(const Value &id, const std::string &method, const Value *params);
     std::string callTool(const Value &id, const Value *params);
     std::string toolStateGet(const Value &id);
+    std::string toolCameraSet(const Value &id, const Value &arguments);
     std::string toolRunFrames(const Value &id, const Value &arguments);
     std::string toolCapture(const Value &id, const Value &arguments);
     std::string toolQuit(const Value &id);
@@ -268,6 +310,9 @@ std::string Session::callTool(const Value &id, const Value *params) {
     if (name->text == "state.get") {
         return toolStateGet(id);
     }
+    if (name->text == "camera.set") {
+        return toolCameraSet(id, args);
+    }
     if (name->text == "run.frames") {
         return toolRunFrames(id, args);
     }
@@ -290,6 +335,14 @@ std::string Session::toolStateGet(const Value &id) {
     size.object.emplace_back("width", makeNumber(static_cast<u64>(extent.width)));
     size.object.emplace_back("height", makeNumber(static_cast<u64>(extent.height)));
 
+    Value world = Value::makeObject();
+    world.object.emplace_back("bricks_allocated",
+                              makeNumber(static_cast<u64>(m_app.worldBricksAllocated())));
+    world.object.emplace_back("capacity", makeNumber(static_cast<u64>(m_app.worldBrickCapacity())));
+    world.object.emplace_back("seed", makeNumber(static_cast<u64>(m_app.worldSeed())));
+    world.object.emplace_back("radius_bricks",
+                              makeNumber(static_cast<i64>(m_app.worldRadiusBricks())));
+
     Value state = Value::makeObject();
     state.object.emplace_back("frame", makeNumber(frames));
     state.object.emplace_back("sim_time_s",
@@ -301,8 +354,42 @@ std::string Session::toolStateGet(const Value &id) {
     state.object.emplace_back("validation", Value::makeBool(m_app.validationEnabled()));
     state.object.emplace_back("extent", std::move(size));
     state.object.emplace_back("capture_done", Value::makeBool(m_app.captureDone()));
+    state.object.emplace_back("camera", cameraJson(m_app.camera()));
+    state.object.emplace_back("world", std::move(world));
 
     return successResponse(id, toolResult(false, ara::json::dump(state)));
+}
+
+std::string Session::toolCameraSet(const Value &id, const Value &arguments) {
+    const Value *positionValue = arguments.find("pos");
+    if (positionValue == nullptr || !positionValue->isArray() || positionValue->array.size() != 3) {
+        return errorResponse(&id, -32602, "camera.set needs pos as [x, y, z]");
+    }
+
+    f64 components[3] = {0.0, 0.0, 0.0};
+    for (std::size_t i = 0; i < 3; ++i) {
+        if (!positionValue->array[i].asDouble(components[i]) || !std::isfinite(components[i])) {
+            return errorResponse(&id, -32602, "camera.set pos must be three finite numbers");
+        }
+    }
+
+    const Value *yawValue = arguments.find("yaw");
+    f64 yaw = 0.0;
+    if (yawValue == nullptr || !yawValue->asDouble(yaw) || !std::isfinite(yaw)) {
+        return errorResponse(&id, -32602, "camera.set needs a finite yaw in degrees");
+    }
+
+    const Value *pitchValue = arguments.find("pitch");
+    f64 pitch = 0.0;
+    if (pitchValue == nullptr || !pitchValue->asDouble(pitch) || !std::isfinite(pitch)) {
+        return errorResponse(&id, -32602, "camera.set needs a finite pitch in degrees");
+    }
+
+    m_app.setCamera(Vec3{static_cast<f32>(components[0]), static_cast<f32>(components[1]),
+                         static_cast<f32>(components[2])},
+                    static_cast<f32>(yaw), static_cast<f32>(pitch));
+
+    return successResponse(id, toolResult(false, ara::json::dump(cameraJson(m_app.camera()))));
 }
 
 std::string Session::toolRunFrames(const Value &id, const Value &arguments) {

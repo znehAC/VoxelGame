@@ -69,6 +69,16 @@ BrickIndex BrickMap::allocate(IVec3 brickCoord) {
     if (m_topGrid[slot] != kBrickEmpty) {
         return kBrickEmpty;
     }
+    // A pending brick is not published in the top grid yet, but it already owns a
+    // pool index and a slot: allocating over it would hand out a second index for
+    // the same slot, and revealPending() would later overwrite the slot with the
+    // pending one, orphaning the first (its voxels lost, never returned to the
+    // free list). Same check beginGeneration() makes.
+    for (const PendingReveal &pending : m_pendingReveals) {
+        if (pending.slot == slot) {
+            return kBrickEmpty;
+        }
+    }
     const BrickIndex index = takeFreeBrick();
     if (index == kBrickEmpty) {
         return kBrickEmpty;

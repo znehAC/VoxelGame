@@ -33,6 +33,13 @@ inline constexpr std::size_t kTopGridVolume =
 // Empty slot in the top grid.
 inline constexpr u32 kBrickEmpty = 0xFFFFFFFFu;
 
+// ── Minimal material palette ───────────────────────────────────────────
+// 0 is air. These three are what the #43 terrain generator writes; ids are
+// just numbers to the store, and a table of names/properties is a later card.
+inline constexpr u16 kVoxelStone = 1;
+inline constexpr u16 kVoxelDirt = 2;
+inline constexpr u16 kVoxelGrass = 3;
+
 // ── Packed voxel ───────────────────────────────────────────────────────
 // A voxel is a single u16, laid out exactly like the Rust prototype and the
 // Slang shaders so the pool can be uploaded with a memcpy:

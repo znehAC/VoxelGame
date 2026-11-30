@@ -1,10 +1,12 @@
 #pragma once
 // ara-engine: top-level application orchestrator
 
+#include "app/Camera.h"
 #include "core/Base.h"
 #include "core/Error.h"
 #include "core/Signals.h"
 #include "core/Types.h"
+#include "gpu/DescriptorManager.h"
 #include <chrono>
 #include <string>
 #include <vulkan/vulkan.h>
@@ -12,12 +14,15 @@
 // Forward
 class Window;
 class VulkanContext;
-class DescriptorManager;
 class SlangCompiler;
 class ShaderRegistry;
 class Texture;
 class ImageReadback;
+class Buffer;
 struct GLFWwindow;
+namespace ara {
+class BrickMap;
+}
 
 // Everything init() takes from the command line: no size, validation or mode is
 // hardcoded in the application any more.
@@ -34,6 +39,10 @@ struct ApplicationConfig {
     std::string capturePath;      // empty = no capture
     bool captureFrameSet = false; // false = capture the last frame of the run
     u64 captureFrame = 0;         // 0-based index of the frame to capture
+
+    // World generation (card #43). Fixed defaults make every run reproducible.
+    u32 worldSeed = 1;
+    i32 worldRadiusBricks = 64;
 
     // Every non-windowed mode is windowless: no surface, no swapchain, no GLFW.
     [[nodiscard]] bool headless() const { return mode != RunMode::Windowed; }
@@ -65,6 +74,14 @@ class Application {
     [[nodiscard]] bool captureDone() const { return m_captureDone; }
     [[nodiscard]] VkExtent2D outputExtent() const;
 
+    // ── Camera and world (MCP state.get / camera.set) ───────────────
+    [[nodiscard]] const ara::Camera &camera() const { return m_camera; }
+    void setCamera(const Vec3 &position, f32 yawDegrees, f32 pitchDegrees);
+    [[nodiscard]] std::size_t worldBricksAllocated() const;
+    [[nodiscard]] std::size_t worldBrickCapacity() const;
+    [[nodiscard]] u32 worldSeed() const { return m_config.worldSeed; }
+    [[nodiscard]] i32 worldRadiusBricks() const { return m_config.worldRadiusBricks; }
+
     // ── Frame step (headless/MCP share it; never inside a frame) ────
     // One offscreen frame: fixed simulated timestep, no acquire, no present.
     Result<void> stepOffscreenFrame();
@@ -82,6 +99,19 @@ class Application {
     std::unique_ptr<ShaderRegistry> m_registry;
     std::unique_ptr<Texture> m_outputImage;
     std::unique_ptr<ImageReadback> m_readback;
+
+    // ── World and camera (card #43) ────────────────────────────────
+    std::unique_ptr<ara::BrickMap> m_world;
+    // World buffers as the shader sees them (set 0 bindings 2..5), device local.
+    std::unique_ptr<Buffer> m_worldTopGrid;
+    std::unique_ptr<Buffer> m_worldPool;
+    std::unique_ptr<Buffer> m_worldOccupancy;
+    std::unique_ptr<Buffer> m_worldHeaders;
+    // Frame constants (set 0 binding 1): a host-visible UBO, kept mapped and
+    // rewritten every frame.
+    std::unique_ptr<Buffer> m_frameConstants;
+    FrameConstants *m_frameConstantsData = nullptr;
+    ara::Camera m_camera;
 
     // ── Configuration ───────────────────────────────────────────────
     ApplicationConfig m_config;
@@ -109,6 +139,7 @@ class Application {
     Result<void> initVulkan();
     Result<void> initSlang();
     Result<void> initOutputImage();
+    Result<void> initWorld();
     Result<void> initPipeline();
 
     Result<void> runWindowed();
@@ -125,6 +156,13 @@ class Application {
     // Rebuilds the storage image and the descriptor set for the current
     // swapchain extent (device must be idle or the frame not yet recorded).
     Result<void> rebuildOutputImage();
+    // Descriptor bindings of the current frame (image, constants, world buffers).
+    [[nodiscard]] ComputeBindings computeBindings() const;
+    // Uploads one CPU-side span into a device-local storage buffer.
+    Result<void> uploadWorldBuffer(std::unique_ptr<Buffer> &destination, const void *data,
+                                   std::size_t bytes, const char *name);
+    // Recomputes and uploads the per-frame constants (camera, time, colour).
+    void writeFrameConstants(const float clearColor[4]);
     void transitionLayout(VkCommandBuffer cmd, VkImage image, VkImageLayout oldLayout,
                           VkImageLayout newLayout);
 };

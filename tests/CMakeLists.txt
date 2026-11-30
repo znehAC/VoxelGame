@@ -26,6 +26,10 @@ set(ara_world_cases
     deferred-reveal
     pool-exhaustion
     top-grid-ring-aliases
+    terrain-deterministic
+    terrain-seed-differs
+    terrain-radius-bounds
+    allocate-pending-coord
 )
 foreach(case IN LISTS ara_world_cases)
     add_test(NAME "ara-world.${case}" COMMAND ara-world-tests "${case}")

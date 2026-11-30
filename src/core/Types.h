@@ -20,11 +20,13 @@ struct AABB {
 };
 
 // ── Per-frame constants passed to GPU ──────────────────────────────────
+// Set 0 binding 1 (uniform buffer). Layout matches `FrameConstants` in
+// assets/shaders/terrain_probe.slang: three column-major matrices and two vec4s.
 struct alignas(16) FrameConstants {
     Mat4 view;
     Mat4 proj;
     Mat4 invViewProj;
-    Vec4 cameraPos;  // .w = time in seconds
-    Vec4 clearColor; // Phase 1: what the compute shader fills
+    Vec4 cameraPos;  // .xyz = eye in metres, .w = time in seconds
+    Vec4 clearColor; // the animated clear colour, kept for the shaders that paint it
 };
-static_assert(sizeof(FrameConstants) <= 256, "FrameConstants must fit in push constants");
+static_assert(sizeof(FrameConstants) == 224, "FrameConstants must match the shader struct");

@@ -1,8 +1,21 @@
 #pragma once
-// ara-engine: descriptor set management for bindless compute
+// ara-engine: descriptor set management for the compute render
 
 #include "core/Base.h"
 #include <vulkan/vulkan.h>
+
+// Bindings of the single compute set (set 0). The order is the contract with
+// assets/shaders/*.slang: output image, frame constants, then the world.
+struct ComputeBindings {
+    VkImageView outputImage = VK_NULL_HANDLE; // 0: storage image (RGBA16F)
+    VkBuffer frameConstants = VK_NULL_HANDLE; // 1: uniform buffer (FrameConstants)
+    VkBuffer topGrid = VK_NULL_HANDLE;        // 2: brick index ring, 128^3 u32
+    VkBuffer pool = VK_NULL_HANDLE;           // 3: brick voxel pool, 2 voxels per u32
+    VkBuffer occupancy = VK_NULL_HANDLE;      // 4: 512 bits per brick
+    VkBuffer headers = VK_NULL_HANDLE;        // 5: BrickHeader[capacity]
+
+    static constexpr u32 kCount = 6;
+};
 
 class DescriptorManager {
   public:
@@ -16,11 +29,12 @@ class DescriptorManager {
     // Call it when the device is idle and the sets are about to be re-created.
     void resetPool();
 
-    // Create a descriptor set layout for a single storage image + push constants
+    // Layout for the compute set: one storage image, one uniform buffer and four
+    // storage buffers, all visible to the compute stage.
     VkDescriptorSetLayout createComputeLayout();
 
-    // Allocate and update a descriptor set pointing at the given storage image
-    VkDescriptorSet allocateSet(VkDescriptorSetLayout layout, VkImageView storageImageView);
+    // Allocate and update a descriptor set pointing at the given resources.
+    VkDescriptorSet allocateSet(VkDescriptorSetLayout layout, const ComputeBindings &bindings);
 
     VkDescriptorPool pool() const { return m_pool; }
 

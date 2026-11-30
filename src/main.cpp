@@ -98,6 +98,8 @@ ApplicationConfig configFromCli(const CliOptions &options) {
     config.capturePath = options.capturePath;
     config.captureFrameSet = options.captureFrameSet;
     config.captureFrame = options.captureFrame;
+    config.worldSeed = options.worldSeed;
+    config.worldRadiusBricks = options.worldRadiusBricks;
     return config;
 }
 

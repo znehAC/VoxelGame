@@ -6,6 +6,7 @@
 
 #include "world/BrickMap.h"
 #include "world/Morton.h"
+#include "world/Terrain.h"
 #include "world/Voxel.h"
 
 #include <array>
@@ -266,6 +267,98 @@ void topGridRingAliases() {
     CHECK(map.brickAt(IVec3{ara::kTopGridSize - 1, 0, 0}) == index);
 }
 
+// 16. The generator is a pure function of the seed: same seed, same bytes.
+void terrainDeterministic() {
+    const std::size_t budget = std::size_t{1} << 20; // ~950 bricks, plenty for radius 3
+    BrickMap a(ara::BrickMap::bricksForBudget(budget));
+    BrickMap b(ara::BrickMap::bricksForBudget(budget));
+    ara::generateTerrain(a, {1, 3});
+    ara::generateTerrain(b, {1, 3});
+
+    CHECK(a.allocatedCount() > 0);
+    CHECK(a.allocatedCount() == b.allocatedCount());
+    CHECK(ara::terrainHash(a) == ara::terrainHash(b));
+    // The hash covers the pool; a direct read pins down what "same" means.
+    for (i32 x = -16; x <= 16; x += 7) {
+        for (i32 z = -16; z <= 16; z += 7) {
+            for (i32 y = 0; y < 32; y += 5) {
+                CHECK(a.voxelAt(IVec3{x, y, z}).packed == b.voxelAt(IVec3{x, y, z}).packed);
+            }
+        }
+    }
+    CHECK(!a.voxelAt(IVec3{0, 0, 0}).isAir()); // ground below the surface, never air
+}
+
+// 17. A different seed is a different world.
+void terrainSeedDiffers() {
+    const std::size_t budget = std::size_t{1} << 20;
+    BrickMap a(ara::BrickMap::bricksForBudget(budget));
+    BrickMap b(ara::BrickMap::bricksForBudget(budget));
+    ara::generateTerrain(a, {1, 3});
+    ara::generateTerrain(b, {2, 3});
+
+    CHECK(ara::terrainHash(a) != ara::terrainHash(b));
+
+    std::size_t differences = 0;
+    for (i32 x = -16; x <= 16; ++x) {
+        for (i32 z = -16; z <= 16; ++z) {
+            for (i32 y = 0; y < 32; ++y) {
+                if (a.voxelAt(IVec3{x, y, z}).packed != b.voxelAt(IVec3{x, y, z}).packed) {
+                    ++differences;
+                }
+            }
+        }
+    }
+    CHECK(differences > 0);
+}
+
+// 18. Nothing is generated (or left pending) outside the requested brick radius.
+void terrainRadiusBounds() {
+    constexpr i32 kRadius = 2;
+    constexpr i32 kBricksY = 4; // the heightmap fits in brick layers 0..3
+    BrickMap map(4096);
+    ara::generateTerrain(map, {9, kRadius});
+    CHECK(map.allocatedCount() > 0);
+
+    std::size_t resident = 0;
+    for (i32 bz = -kRadius - 2; bz <= kRadius + 2; ++bz) {
+        for (i32 bx = -kRadius - 2; bx <= kRadius + 2; ++bx) {
+            for (i32 by = -1; by <= kBricksY; ++by) {
+                const bool inside = bx >= -kRadius && bx <= kRadius && bz >= -kRadius &&
+                                    bz <= kRadius && by >= 0 && by < kBricksY;
+                const BrickIndex index = map.brickAt(IVec3{bx, by, bz});
+                if (inside) {
+                    if (index != ara::kBrickEmpty) {
+                        ++resident;
+                    }
+                } else {
+                    CHECK(index == ara::kBrickEmpty);
+                }
+            }
+        }
+    }
+    CHECK(resident == map.allocatedCount()); // every resident brick is inside the radius
+    CHECK(map.brickAt(IVec3{0, 0, 0}) != ara::kBrickEmpty); // and they were all revealed
+}
+
+// 19. allocate() refuses a slot a pending (unrevealed) brick already owns.
+void allocatePendingCoord() {
+    BrickMap map(2);
+    const BrickIndex first = map.beginGeneration(IVec3{0, 0, 0});
+    CHECK(first != ara::kBrickEmpty);
+
+    // Without the pending check this would hand out a second pool index for the
+    // same slot; the later reveal would orphan the first one.
+    CHECK(map.allocate(IVec3{0, 0, 0}) == ara::kBrickEmpty);
+    CHECK(map.allocatedCount() == 1);
+
+    map.revealPending();
+    CHECK(map.brickAt(IVec3{0, 0, 0}) == first);
+    CHECK(map.allocate(IVec3{0, 0, 0}) == ara::kBrickEmpty); // published already
+    CHECK(map.allocate(IVec3{8, 0, 0}) != ara::kBrickEmpty); // a free slot still works
+    CHECK(map.allocatedCount() == 2);
+}
+
 struct TestCase {
     const char *name;
     void (*run)();
@@ -289,6 +382,10 @@ constexpr TestCase kTests[] = {
     {"deferred-reveal", deferredReveal},
     {"pool-exhaustion", poolExhaustion},
     {"top-grid-ring-aliases", topGridRingAliases},
+    {"terrain-deterministic", terrainDeterministic},
+    {"terrain-seed-differs", terrainSeedDiffers},
+    {"terrain-radius-bounds", terrainRadiusBounds},
+    {"allocate-pending-coord", allocatePendingCoord},
 };
 
 } // namespace
