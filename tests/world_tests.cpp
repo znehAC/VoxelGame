@@ -993,6 +993,71 @@ void editAliasSucceedsAfterFailedEdit() {
     CHECK(replayed.voxelAt(IVec3{1, 1, 1}).isAir());
 }
 
+// 45. A batch whose later edit alias-evicts the page of an earlier edit must
+//     not let that earlier write land in the memory the eviction handed over:
+//     the slice-2 ghost (commit H). The batch is applied, the evicted page's
+//     voxel is gone, and the surviving page matches a store written by its own
+//     edit alone.
+void editBatchAliasWritesToOwner() {
+    BrickMap live(256); // four pages
+    MemorySink sink;
+    ara::Edits edits(live, &sink);
+    const std::array<ara::VoxelEdit, 1> first{ara::VoxelEdit{0, 1, 0, 5}};
+    CHECK(edits.apply(first, ara::EditOrigin::Edit).has_value());
+    CHECK(live.voxelAt(IVec3{0, 1, 0}).id() == 5);
+
+    // (1,1,2) is page 0; (1024,1,1) is page 32, the same ring cell. The second
+    // edit evicts page 0; the first must not write into page 32's brick.
+    const std::array<ara::VoxelEdit, 2> batch{ara::VoxelEdit{1, 1, 2, 9},
+                                              ara::VoxelEdit{1024, 1, 1, 7}};
+    CHECK(edits.apply(batch, ara::EditOrigin::Edit).has_value());
+    CHECK(live.pageSlot(ara::PageCoord{0, 0, 0}) == ara::kBrickEmpty);
+    CHECK(live.pageSlot(ara::PageCoord{32, 0, 0}) != ara::kBrickEmpty);
+    CHECK(live.voxelAt(IVec3{1025, 1, 2}).isAir()); // the ghost that used to appear
+    CHECK(live.voxelAt(IVec3{1024, 1, 1}).id() == 7);
+    CHECK(edits.dirtyPages().size() == 1); // only the page that still exists
+    CHECK(edits.dirtyPages()[0].x == 32);
+
+    // Page 32 holds exactly what its own edit wrote: no smuggled voxel.
+    BrickMap reference(256);
+    MemorySink referenceSink;
+    ara::Edits referenceEdits(reference, &referenceSink);
+    const std::array<ara::VoxelEdit, 1> onlyB{ara::VoxelEdit{1024, 1, 1, 7}};
+    CHECK(referenceEdits.apply(onlyB, ara::EditOrigin::Edit).has_value());
+    CHECK(live.pageHash(ara::PageCoord{32, 0, 0}) == reference.pageHash(ara::PageCoord{32, 0, 0}));
+
+    // Replay applies the same blocks to an empty store and lands on the same
+    // content: both lose page 0, neither grows a ghost.
+    BrickMap replayed(256);
+    CHECK(ara::replayJournal(replayed, 1, 0, sink.allRecords).has_value());
+    CHECK(ara::terrainHash(replayed) == ara::terrainHash(live));
+    CHECK(replayed.voxelAt(IVec3{1025, 1, 2}).isAir());
+    CHECK(replayed.voxelAt(IVec3{1024, 1, 1}).id() == 7);
+    CHECK(replayed.voxelAt(IVec3{0, 1, 0}).isAir()); // page 0 was evicted in both
+}
+
+// 46. The same multi-page batch without any alias writes every voxel where it
+//     belongs and marks both pages dirty.
+void editBatchTwoPagesNoAlias() {
+    BrickMap live(1024); // many pages: (0,0,0) and (1,0,0) both fit, no alias
+    MemorySink sink;
+    ara::Edits edits(live, &sink);
+    const std::array<ara::VoxelEdit, 2> batch{ara::VoxelEdit{1, 1, 1, 9},
+                                              ara::VoxelEdit{36, 2, 2, 7}};
+    CHECK(edits.apply(batch, ara::EditOrigin::Edit).has_value());
+    CHECK(live.voxelAt(IVec3{1, 1, 1}).id() == 9);
+    CHECK(live.voxelAt(IVec3{36, 2, 2}).id() == 7);
+    CHECK(live.pagesResident() == 2);
+    CHECK(live.contentEvictions() == 0);
+    CHECK(edits.dirtyPages().size() == 2);
+
+    BrickMap replayed(1024);
+    CHECK(ara::replayJournal(replayed, 1, 0, sink.allRecords).has_value());
+    CHECK(ara::terrainHash(replayed) == ara::terrainHash(live));
+    CHECK(replayed.voxelAt(IVec3{1, 1, 1}).id() == 9);
+    CHECK(replayed.voxelAt(IVec3{36, 2, 2}).id() == 7);
+}
+
 struct TestCase {
     const char *name;
     void (*run)();
@@ -1045,6 +1110,8 @@ constexpr TestCase kTests[] = {
     {"edit-alias-fails-journal-keeps-store", editAliasFailsJournalKeepsStore},
     {"journal-sync-failure-aborts", journalSyncFailureAborts},
     {"edit-alias-succeeds-after-failed-edit", editAliasSucceedsAfterFailedEdit},
+    {"edit-batch-alias-writes-to-owner", editBatchAliasWritesToOwner},
+    {"edit-batch-two-pages-no-alias", editBatchTwoPagesNoAlias},
 };
 
 } // namespace

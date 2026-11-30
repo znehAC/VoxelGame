@@ -23,7 +23,11 @@
 //
 // An Origin::Edit alias eviction is a normal cache eviction (D8) and succeeds;
 // only Origin::Generation fails with WorldDoesNotFit when a page of revealed
-// terrain would be evicted (D11).
+// terrain would be evicted (D11). In a successful batch that evicts a page (D8),
+// commit resolves every page/brick before writing, so an edit never lands in
+// memory another page took over; a voxel whose page the batch evicted is left
+// unwritten (it stays in the journal and comes back with the page's
+// regeneration).
 
 #include "core/Error.h"
 #include "world/BrickMap.h"

@@ -197,10 +197,14 @@ Result<void> Edits::apply(std::span<const VoxelEdit> batch, EditOrigin origin) {
     // and the block written in phase 2 always describes a mutation that
     // happened. Touched bricks are published together, exactly like
     // revealPending(), so a brick never shows up half edited.
+    //
+    // Resolve every brick of the batch first: ensureBrickForWrite() may still
+    // alias-evict a page, and an index derived before that eviction would point
+    // into the memory the eviction handed to a different page. Only after all
+    // pages/bricks are resolved and nothing else can be evicted or allocated do
+    // the writes run, each against the page that owns its coordinate at commit.
     std::vector<TouchedBrick> touched;
     touched.reserve(4);
-    std::vector<BrickIndex> targets;
-    targets.reserve(batch.size());
     for (const VoxelEdit &edit : batch) {
         const BrickCoord64 coord = worldToBrick64(edit.x, edit.y, edit.z);
         BrickIndex index = kBrickEmpty;
@@ -215,22 +219,38 @@ Result<void> Edits::apply(std::span<const VoxelEdit> batch, EditOrigin origin) {
             assert(index != kBrickEmpty); // phase 1 proved a slot is available
             touched.push_back(TouchedBrick{coord, index});
         }
-        targets.push_back(index);
     }
 
-    for (std::size_t i = 0; i < batch.size(); ++i) {
-        if (targets[i] == kBrickEmpty) {
-            continue; // unreachable: guarded by the assert above
+    for (const VoxelEdit &edit : batch) {
+        const BrickCoord64 coord = worldToBrick64(edit.x, edit.y, edit.z);
+        const PageCoord page = brickToPage(coord);
+        if (m_world.pageSlot(page) == kBrickEmpty) {
+            // The batch itself evicted this page through the ring alias (D8):
+            // its coordinate is no longer in the store, so there is nothing to
+            // write and the page is not dirty. The edit stays in the journal
+            // and returns when the page is regenerated and the journal replayed.
+            continue;
         }
-        const VoxelEdit &edit = batch[i];
+        // The page is resident, so ensureBrickForWrite cannot evict anything
+        // here: it either finds the brick resolved above or rebuilds the brick
+        // of a page the batch re-allocated after a reset. Either way the write
+        // lands on the page that owns the coordinate at commit time, never on
+        // an index derived before an eviction.
+        const BrickIndex index = m_world.ensureBrickForWrite(coord);
+        assert(index != kBrickEmpty); // a resident page always yields its brick
         const std::array<i32, 3> local{voxelLocalInBrick(edit.x), voxelLocalInBrick(edit.y),
                                        voxelLocalInBrick(edit.z)};
-        m_world.writeLocal(targets[i], IVec3{local[0], local[1], local[2]},
-                           PackedVoxel{edit.voxel});
-        m_dirtyPages.push_back(worldToPage(edit.x, edit.y, edit.z));
+        m_world.writeLocal(index, IVec3{local[0], local[1], local[2]}, PackedVoxel{edit.voxel});
+        m_dirtyPages.push_back(page);
     }
+
+    // Publish only the bricks whose page is still resident: publishing a brick
+    // of an evicted page would reveal an allocated-but-empty brick the batch
+    // never wrote.
     for (const TouchedBrick &brick : touched) {
-        m_world.publishBrick(brick.coord);
+        if (m_world.pageSlot(brickToPage(brick.coord)) != kBrickEmpty) {
+            m_world.publishBrick(brick.coord);
+        }
     }
 
     std::sort(m_dirtyPages.begin(), m_dirtyPages.end());
