@@ -16,8 +16,11 @@ class Buffer {
     Buffer(const Buffer &) = delete;
     Buffer &operator=(const Buffer &) = delete;
 
+    // `allocFlags` carries VMA allocation flags (e.g. the host-access bits of a
+    // staging buffer). Default keeps the plain device-local behaviour.
     Result<void> create(VmaAllocator allocator, VkDeviceSize size, VkBufferUsageFlags usage,
-                        VmaMemoryUsage memUsage, const char *name = nullptr);
+                        VmaMemoryUsage memUsage, VmaAllocationCreateFlags allocFlags = 0,
+                        const char *name = nullptr);
 
     void destroy();
 
@@ -29,7 +32,10 @@ class Buffer {
     // Map for CPU access (staging buffers only)
     void *map();
     void unmap();
+    // After the GPU wrote into the buffer: flush that range to host memory.
     void flush(VkDeviceSize offset = 0, VkDeviceSize size = VK_WHOLE_SIZE);
+    // Before the CPU reads what the GPU wrote: invalidate the host caches.
+    void invalidate(VkDeviceSize offset = 0, VkDeviceSize size = VK_WHOLE_SIZE);
 
   private:
     VmaAllocator m_allocator = VK_NULL_HANDLE;

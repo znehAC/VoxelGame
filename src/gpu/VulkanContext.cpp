@@ -63,18 +63,20 @@ static void destroyDebugMessenger(VkInstance instance, VkDebugUtilsMessengerEXT 
 
 VulkanContext::~VulkanContext() { shutdown(); }
 
-Result<void> VulkanContext::init(const Window &window, bool enableValidation) {
-    m_window = &window;
+Result<void> VulkanContext::init(const Window *window, bool enableValidation) {
+    m_window = window;
 
-    // 1. Instance
-    auto r = createInstance(enableValidation);
+    // 1. Instance (window extensions only when there is a window to present to)
+    auto r = createInstance(enableValidation, window != nullptr);
     if (!r)
         return r;
 
-    // 2. Surface
-    r = createSurface(window);
-    if (!r)
-        return r;
+    // 2. Surface (windowed only)
+    if (window != nullptr) {
+        r = createSurface(*window);
+        if (!r)
+            return r;
+    }
 
     // 3. Physical device
     r = pickPhysicalDevice();
@@ -92,10 +94,12 @@ Result<void> VulkanContext::init(const Window &window, bool enableValidation) {
     if (!r)
         return r;
 
-    // 6. Swapchain
-    r = createSwapchain();
-    if (!r)
-        return r;
+    // 6. Swapchain (windowed only: a headless run renders into its own images)
+    if (m_surface != VK_NULL_HANDLE) {
+        r = createSwapchain();
+        if (!r)
+            return r;
+    }
 
     // 7. Sync objects
     r = createSyncObjects();
@@ -107,7 +111,7 @@ Result<void> VulkanContext::init(const Window &window, bool enableValidation) {
     if (!r)
         return r;
 
-    LOG_INFO("VulkanContext initialized successfully");
+    LOG_INFO("VulkanContext initialized successfully (%s)", headless() ? "headless" : "windowed");
     return {};
 }
 
@@ -264,7 +268,150 @@ void VulkanContext::endFrame(u32 imageIndex) {
         ARA_ASSERT(result == VK_SUCCESS, "Queue present failed");
     }
 
+    m_lastSubmittedFrame = m_frameIndex;
     m_frameIndex = (m_frameIndex + 1) % kMaxFramesInFlight;
+}
+
+// ── Offscreen frame cycle ─────────────────────────────────────────────
+
+Result<void> VulkanContext::beginOffscreenFrame() {
+    ARA_ASSERT(m_surface == VK_NULL_HANDLE, "beginOffscreenFrame() needs a headless context");
+
+    auto &frame = m_frames[m_frameIndex];
+
+    VkResult result = vkWaitForFences(m_device, 1, &frame.fence, VK_TRUE, UINT64_MAX);
+    if (result != VK_SUCCESS) {
+        LOG_ERROR("vkWaitForFences failed: %d", static_cast<int>(result));
+        return std::unexpected(ErrorCode::VulkanInitFailed);
+    }
+    result = vkResetFences(m_device, 1, &frame.fence);
+    if (result != VK_SUCCESS) {
+        LOG_ERROR("vkResetFences failed: %d", static_cast<int>(result));
+        return std::unexpected(ErrorCode::VulkanInitFailed);
+    }
+    result = vkResetCommandPool(m_device, frame.commandPool, 0);
+    if (result != VK_SUCCESS) {
+        LOG_ERROR("vkResetCommandPool failed: %d", static_cast<int>(result));
+        return std::unexpected(ErrorCode::VulkanInitFailed);
+    }
+
+    VkCommandBufferBeginInfo beginInfo{};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    result = vkBeginCommandBuffer(frame.commandBuffer, &beginInfo);
+    if (result != VK_SUCCESS) {
+        LOG_ERROR("vkBeginCommandBuffer failed: %d", static_cast<int>(result));
+        return std::unexpected(ErrorCode::VulkanInitFailed);
+    }
+    return {};
+}
+
+Result<void> VulkanContext::endOffscreenFrame() {
+    ARA_ASSERT(m_surface == VK_NULL_HANDLE, "endOffscreenFrame() needs a headless context");
+
+    auto &frame = m_frames[m_frameIndex];
+
+    VkResult result = vkEndCommandBuffer(frame.commandBuffer);
+    if (result != VK_SUCCESS) {
+        LOG_ERROR("vkEndCommandBuffer failed: %d", static_cast<int>(result));
+        return std::unexpected(ErrorCode::VulkanInitFailed);
+    }
+
+    // No imageAvailable/renderFinished: nothing crosses queues or gets presented,
+    // so the frame-in-flight fence is the only thing that orders the frame.
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &frame.commandBuffer;
+
+    result = vkQueueSubmit(m_graphicsQueue, 1, &submit, frame.fence);
+    if (result != VK_SUCCESS) {
+        LOG_ERROR("vkQueueSubmit failed: %d", static_cast<int>(result));
+        return std::unexpected(ErrorCode::VulkanInitFailed);
+    }
+
+    m_lastSubmittedFrame = m_frameIndex;
+    m_frameIndex = (m_frameIndex + 1) % kMaxFramesInFlight;
+    return {};
+}
+
+Result<void> VulkanContext::waitForFrameCompletion() {
+    VkFence fence = m_frames[m_lastSubmittedFrame].fence;
+    VkResult result = vkWaitForFences(m_device, 1, &fence, VK_TRUE, UINT64_MAX);
+    if (result != VK_SUCCESS) {
+        LOG_ERROR("vkWaitForFences failed while waiting for the frame: %d",
+                  static_cast<int>(result));
+        return std::unexpected(ErrorCode::ReadbackFailed);
+    }
+    return {};
+}
+
+// ── One-shot submit (capture/readback) ────────────────────────────────
+
+Result<void> VulkanContext::submitOneShot(const std::function<void(VkCommandBuffer)> &record) {
+    VkCommandPoolCreateInfo poolInfo{};
+    poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    poolInfo.queueFamilyIndex = m_gfxQueueFamily;
+
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkResult result = vkCreateCommandPool(m_device, &poolInfo, nullptr, &pool);
+    if (result != VK_SUCCESS) {
+        LOG_ERROR("vkCreateCommandPool failed for a one-shot submit: %d", static_cast<int>(result));
+        return std::unexpected(ErrorCode::ReadbackFailed);
+    }
+
+    VkCommandBufferAllocateInfo allocInfo{};
+    allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    allocInfo.commandPool = pool;
+    allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocInfo.commandBufferCount = 1;
+
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    result = vkAllocateCommandBuffers(m_device, &allocInfo, &cmd);
+    if (result != VK_SUCCESS) {
+        LOG_ERROR("vkAllocateCommandBuffers failed: %d", static_cast<int>(result));
+        vkDestroyCommandPool(m_device, pool, nullptr);
+        return std::unexpected(ErrorCode::ReadbackFailed);
+    }
+
+    VkCommandBufferBeginInfo beginInfo{};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+
+    VkFenceCreateInfo fenceInfo{};
+    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+
+    VkFence fence = VK_NULL_HANDLE;
+    result = vkCreateFence(m_device, &fenceInfo, nullptr, &fence);
+    if (result == VK_SUCCESS) {
+        result = vkBeginCommandBuffer(cmd, &beginInfo);
+    }
+    if (result == VK_SUCCESS) {
+        record(cmd);
+        result = vkEndCommandBuffer(cmd);
+    }
+    if (result == VK_SUCCESS) {
+        VkSubmitInfo submit{};
+        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cmd;
+        result = vkQueueSubmit(m_graphicsQueue, 1, &submit, fence);
+    }
+    if (result == VK_SUCCESS) {
+        result = vkWaitForFences(m_device, 1, &fence, VK_TRUE, UINT64_MAX);
+    }
+
+    if (fence != VK_NULL_HANDLE) {
+        vkDestroyFence(m_device, fence, nullptr);
+    }
+    vkDestroyCommandPool(m_device, pool, nullptr); // also frees `cmd`
+
+    if (result != VK_SUCCESS) {
+        LOG_ERROR("One-shot submit failed: %d", static_cast<int>(result));
+        return std::unexpected(ErrorCode::ReadbackFailed);
+    }
+    return {};
 }
 
 void VulkanContext::waitUntilFramebufferIsUsable() {
@@ -294,7 +441,7 @@ VkImage VulkanContext::swapchainImage(u32 index) const {
 
 // ── Instance creation ─────────────────────────────────────────────────
 
-Result<void> VulkanContext::createInstance(bool enableValidation) {
+Result<void> VulkanContext::createInstance(bool enableValidation, bool hasWindow) {
     u32 apiVersion;
     vkEnumerateInstanceVersion(&apiVersion);
     LOG_INFO("Vulkan instance version: %u.%u.%u", VK_API_VERSION_MAJOR(apiVersion),
@@ -310,8 +457,12 @@ Result<void> VulkanContext::createInstance(bool enableValidation) {
     appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
     appInfo.apiVersion = VK_API_VERSION_1_3;
 
-    // Required extensions from GLFW
-    auto requiredExtensions = Window::requiredVulkanExtensions();
+    // Required extensions from GLFW — only a run that opens a window presents to
+    // a surface, so a headless instance asks for none of them.
+    std::vector<const char *> requiredExtensions;
+    if (hasWindow) {
+        requiredExtensions = Window::requiredVulkanExtensions();
+    }
 
     // Add debug utils if validation enabled
     if (enableValidation) {
@@ -435,10 +586,11 @@ Result<void> VulkanContext::createDevice(const DeviceFeatures &features) {
     queueInfo.queueCount = 1;
     queueInfo.pQueuePriorities = &queuePriority;
 
-    // Device extensions
-    std::vector<const char *> deviceExtensions = {
-        VK_KHR_SWAPCHAIN_EXTENSION_NAME,
-    };
+    // Device extensions: the swapchain one only exists when there is a surface.
+    std::vector<const char *> deviceExtensions;
+    if (m_surface != VK_NULL_HANDLE) {
+        deviceExtensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    }
 
     VkDeviceCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;

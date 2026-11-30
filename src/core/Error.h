@@ -17,6 +17,10 @@ enum class ErrorCode : u32 {
     SlangCompileFailed,
     ShaderNotFound,
 
+    // Capture
+    ReadbackFailed,
+    CaptureFailed,
+
     // General
     InvalidArgument,
     WindowCreationFailed,
