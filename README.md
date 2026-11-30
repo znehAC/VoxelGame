@@ -20,8 +20,23 @@ cmake --preset debug && cmake --build --preset debug
 
 Release (LTO): `cmake --preset release && cmake --build --preset release`.
 
-Needs a Vulkan-capable GPU and a display on the first step; there is no headless
-mode yet.
+## Run
+
+Windowed (needs a Vulkan-capable GPU and a display):
+
+```sh
+./build/debug/src/ara                        # until the window closes or SIGTERM
+./build/debug/src/ara --width 1280 --height 720 --capture /tmp/frame.png
+```
+
+Headless — no window, no display, no GLFW — with a PNG of the last frame:
+
+```sh
+./build/debug/src/ara --headless --frames 120 --capture /tmp/frame.png
+```
+
+`--help` lists every flag. Exit codes: `0` success (including a run stopped by
+`SIGTERM`/`SIGINT`), `1` runtime failure, `2` bad usage.
 
 ## Where things are
 
