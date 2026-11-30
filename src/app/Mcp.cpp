@@ -33,6 +33,13 @@ constexpr i64 kMaxFramesPerCall = 1'000'000;
 constexpr i64 kDefaultRunTimeoutMs = 10'000;
 constexpr i64 kMaxRunTimeoutMs = 3'600'000;
 
+// Longest JSON-RPC line the server buffers: one message must fit in 1 MiB.
+// Without a cap a client that streams bytes with no '\n' grows the line buffer
+// without bound (minutes of CPU, hundreds of MB of RSS). Past the cap the line
+// is answered with -32700, its remaining bytes are dropped up to the next '\n',
+// and the server keeps serving.
+constexpr std::size_t kMaxLineBytes = std::size_t{1} << 20; // 1 MiB
+
 std::string formatDouble(f64 value, int decimals) {
     char buffer[64];
     std::snprintf(buffer, sizeof(buffer), "%.*f", decimals, value);
@@ -425,7 +432,10 @@ Result<void> McpServer::serve() {
     LOG_INFO("MCP server listening on stdio");
 
     Session session(m_app);
-    std::string pending;
+    std::string pending;      // bytes of the current line, consumed prefix included
+    std::size_t consumed = 0; // where the current line starts in `pending`
+    std::size_t scanned = 0;  // pending[0..scanned) is known to hold no '\n'
+    bool discarding = false;  // an oversized line is being dropped up to its '\n'
     bool eof = false;
     bool stdoutBroken = false;
 
@@ -462,15 +472,43 @@ Result<void> McpServer::serve() {
         if (got == 0) {
             eof = true;
         } else {
-            pending.append(buffer, static_cast<std::size_t>(got));
+            std::string_view chunk(buffer, static_cast<std::size_t>(got));
+            if (discarding) {
+                // Dropping an oversized line: skip bytes up to its '\n' without
+                // buffering anything, so memory stays flat however big it is.
+                const std::size_t newline = chunk.find('\n');
+                if (newline == std::string_view::npos) {
+                    chunk = {};
+                } else {
+                    discarding = false;
+                    chunk.remove_prefix(newline + 1);
+                }
+            }
+            pending.append(chunk);
         }
 
+        // Hand over the complete lines. Each byte is scanned once (the search
+        // resumes at `scanned`) and the consumed prefix is erased once per read,
+        // so buffering stays amortized O(1) per byte instead of rescanning the
+        // whole buffer after every read.
         std::size_t newline = 0;
-        while ((newline = pending.find('\n')) != std::string::npos) {
-            std::string line = pending.substr(0, newline);
-            pending.erase(0, newline + 1);
+        while ((newline = pending.find('\n', scanned)) != std::string::npos) {
+            if (newline - consumed > kMaxLineBytes) {
+                // A complete but oversized line: reject it once and drop it.
+                if (!writeResponse(errorResponse(nullptr, -32700,
+                                                 "parse error: line exceeds the 1 MiB limit"))) {
+                    stdoutBroken = true;
+                    break;
+                }
+                consumed = newline + 1;
+                scanned = consumed;
+                continue;
+            }
+            std::string_view line(pending.data() + consumed, newline - consumed);
+            consumed = newline + 1;
+            scanned = consumed;
             if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
+                line.remove_suffix(1);
             }
             serveLine(session, line, stdoutBroken);
             if (session.quitRequested() || session.fatal() || stdoutBroken) {
@@ -478,10 +516,38 @@ Result<void> McpServer::serve() {
             }
         }
 
+        if (consumed > 0) {
+            pending.erase(0, consumed);
+            scanned -= consumed;
+            consumed = 0;
+        }
+        if (stdoutBroken) {
+            break;
+        }
+
+        // A line already over the cap with no '\n' in sight can never complete:
+        // reject it and drop the rest up to the next '\n'. Bytes that arrive
+        // meanwhile are skipped above, never buffered.
+        if (!discarding && pending.size() > kMaxLineBytes) {
+            LOG_WARN("rejecting a JSON-RPC line longer than %zu bytes", kMaxLineBytes);
+            pending.clear();
+            scanned = 0;
+            discarding = true;
+            if (!writeResponse(
+                    errorResponse(nullptr, -32700, "parse error: line exceeds the 1 MiB limit"))) {
+                stdoutBroken = true;
+                break;
+            }
+        }
+
         if (eof) {
             // A final message without a trailing newline still counts.
-            if (!pending.empty() && !session.quitRequested()) {
-                serveLine(session, pending, stdoutBroken);
+            if (!pending.empty() && !discarding && !session.quitRequested()) {
+                std::string_view line(pending.data(), pending.size());
+                if (line.back() == '\r') {
+                    line.remove_suffix(1);
+                }
+                serveLine(session, line, stdoutBroken);
                 pending.clear();
             }
             break;
