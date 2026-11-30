@@ -157,7 +157,9 @@ Result<std::vector<JournalRecord>> decodeJournalBatch(std::span<const u8> bytes)
 
 Result<void> replayJournal(BrickMap &map, u32 seed, i32 radiusBricks,
                            std::span<const JournalRecord> records) {
-    generateTerrain(map, {seed, radiusBricks});
+    if (auto generated = generateTerrain(map, {seed, radiusBricks}); !generated) {
+        return std::unexpected(generated.error());
+    }
 
     DiscardSink discard; // replay must not journal itself
     Edits edits(map, &discard);

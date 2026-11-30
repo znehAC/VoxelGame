@@ -101,6 +101,10 @@ class BrickMap {
     [[nodiscard]] std::size_t allocatedCount() const noexcept;
     // Pages holding at least one published brick.
     [[nodiscard]] std::size_t pagesResident() const noexcept;
+    // Page evictions that discarded at least one published brick. Generation
+    // compares it before and after an apply to fail closed (D11) instead of
+    // losing terrain; an Origin::Edit eviction is a normal eviction (D8).
+    [[nodiscard]] std::size_t contentEvictions() const noexcept { return m_contentEvictions; }
     [[nodiscard]] f32 utilization() const noexcept;
 
     // Top grid index for a brick coordinate; wraps modulo 128 on all axes.
@@ -222,6 +226,7 @@ class BrickMap {
     std::vector<u32> m_occupancy;
     std::vector<BrickHeader> m_headers;
     std::vector<PendingReveal> m_pendingReveals;
+    std::size_t m_contentEvictions{0};
     // Page residency: world page coord -> pool page slot, and the pool side.
     std::map<PageCoord, BrickIndex> m_pageSlots;
     std::vector<BrickIndex> m_pageFreeList;

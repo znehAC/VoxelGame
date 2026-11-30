@@ -45,7 +45,9 @@ Headless — no window, no display, no GLFW — with a PNG of the last frame:
 the world; the defaults, 1 and 64, are the golden camera/world pair. The radius is
 half-open — `[0, R)` bricks on each horizontal axis, `R` up to 64 — so `64` covers
 exactly the 128-brick ring of the top grid with no wrap alias; larger values are
-clamped with a warning and `state.get` always reports the effective radius.
+clamped with a warning and `state.get` always reports the effective radius. A radius
+that needs more pages than the resident budget holds fails the boot instead of
+truncating the world: reduce `--world-radius`.
 `--help` lists every flag. Exit codes: `0` success (including a run stopped by
 `SIGTERM`/`SIGINT`), `1` runtime failure, `2` bad usage.
 
@@ -69,7 +71,7 @@ SIGPIPE (141). Message shapes and the full tool list are in
 
 ### Tests
 
-`ctest --preset debug` (or `release`) runs 37 named cases: 36 world cases against
+`ctest --preset debug` (or `release`) runs 40 named cases: 39 world cases against
 `ara-world` (no GPU, no window) plus `ara-app.headless-silent`, which boots the
 real binary once and fails on any `VK[...]` line (warnings included) or `VUID`.
 `tests/golden/` holds

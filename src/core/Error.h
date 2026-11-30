@@ -29,6 +29,10 @@ enum class ErrorCode : u32 {
     OutOfRange,
     // The page pool could not satisfy an allocation.
     OutOfMemory,
+    // A generation needed more 32^3 pages than the pool holds and would have
+    // evicted already-revealed terrain: the boot fails instead of losing world
+    // content silently (spec D11).
+    WorldDoesNotFit,
     // A SIGTERM/SIGINT landed while a blocking wait was in progress: the caller
     // must leave the loop and shut down normally (this is not a failure).
     QuitRequested,

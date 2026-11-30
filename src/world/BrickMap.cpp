@@ -149,6 +149,9 @@ void BrickMap::evictPage(PageCoord page) {
         return;
     }
     const BrickIndex slot = it->second;
+    if (pageHasPublishedBrick(slot)) {
+        ++m_contentEvictions; // revealed terrain is about to be lost
+    }
 
     // Clear every brick of this page from the top grid; those ring cells belong
     // to this page only, so no other page's published brick is touched.

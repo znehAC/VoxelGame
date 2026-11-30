@@ -214,7 +214,7 @@ GLFW. Link order matters; keep the dependency direction one-way.
 
 ## Tests
 
-`ctest --preset debug` (or `release`) runs 37 named cases: 36 `ara-world.<case>`
+`ctest --preset debug` (or `release`) runs 40 named cases: 39 `ara-world.<case>`
 against the `ara-world-tests` binary (no GPU, no window) plus
 `ara-app.headless-silent`, which runs the real `ara --headless --frames 1` and
 fails if stderr carries a `VK[` (any level, warnings included) or `VUID` line. Each world case is
@@ -245,7 +245,10 @@ debug and release already differ on a few silhouette pixels (measured: 71 of
   each, so 256 MiB buys 3,799 pages = **243,136 bricks** (12 bricks of the
   1,104-byte-per-brick budget stay unaddressable). `state.get` reports
   `capacity_pages`/`capacity_bricks` after any clamp by `maxStorageBufferRange`,
-  plus `pages_resident` and `bricks_allocated`.
+  plus `pages_resident` and `bricks_allocated`. A generation that needs more
+  pages than the pool holds fails the boot (`WorldDoesNotFit`; reduce
+  `--world-radius`) instead of evicting revealed terrain — only an explicit
+  `Origin::Edit` eviction (D8) discards a page without error.
 - Writing: `world::Edits` is the single mutation point — a batch of voxels in
   i64 world coordinates (`ara::VoxelEdit`), validated as a whole, with
   `Generation` (not journaled) and `Edit` (write-ahead to a `JournalSink`)
@@ -260,7 +263,7 @@ debug and release already differ on a few silhouette pixels (measured: 71 of
   right now; the build-time `slangc` step is what feeds the app.
 - `clear_image.slang` is still compiled but nothing binds it any more; the app
   loads `visibility.spv` and `shade.spv`.
-- There are tests (`ctest --preset debug|release`, 37 cases) and two versioned
+- There are tests (`ctest --preset debug|release`, 40 cases) and two versioned
   goldens, but **no CI** yet. The CLI, the headless run, the PNG capture and the
   MCP control surface (`--mcp`: `state.get`, `camera.set`, `raycast`,
   `gbuffer.sample`, `run.frames`, `capture`, `quit`) exist; `world.edit`, `bench.report`, `log.tail`, JSON logs,

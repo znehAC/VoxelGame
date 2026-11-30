@@ -47,6 +47,9 @@ set(ara_world_cases
     replay-matches-live
     replay-rejects-order
     world-hash-order-matters
+    terrain-does-not-fit
+    terrain-fits-without-evictions
+    edit-evicts-without-error
 )
 foreach(case IN LISTS ara_world_cases)
     add_test(NAME "ara-world.${case}" COMMAND ara-world-tests "${case}")

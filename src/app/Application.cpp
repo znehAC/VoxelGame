@@ -240,8 +240,21 @@ Result<void> Application::initWorld() {
     }
 
     m_world = std::make_unique<ara::BrickMap>(ara::BrickMap::bricksForBudget(budget));
-    m_worldBounds =
-        ara::generateTerrain(*m_world, {m_config.worldSeed, m_config.worldRadiusBricks});
+    const ara::TerrainParams terrainParams{m_config.worldSeed, m_config.worldRadiusBricks};
+    auto generated = ara::generateTerrain(*m_world, terrainParams);
+    if (!generated) {
+        if (generated.error() == ErrorCode::WorldDoesNotFit) {
+            // Fail the boot instead of keeping a world the budget truncated (D11).
+            LOG_ERROR("World radius %d needs %zu pages but the budget holds %zu "
+                      "(capacity_pages); reduce --world-radius",
+                      m_config.worldRadiusBricks, ara::terrainPages(terrainParams),
+                      m_world->capacityPages());
+        } else {
+            LOG_ERROR("World generation failed: %s", errorString(generated.error()));
+        }
+        return std::unexpected(generated.error());
+    }
+    m_worldBounds = *generated;
 
     LOG_INFO("World: seed %u, radius %d bricks, %zu/%zu bricks resident, bounds [%d..%d]x[%d..%d]x"
              "[%d..%d]",
@@ -249,9 +262,6 @@ Result<void> Application::initWorld() {
              m_world->capacity(), m_worldBounds.minBrick.x, m_worldBounds.maxBrick.x,
              m_worldBounds.minBrick.y, m_worldBounds.maxBrick.y, m_worldBounds.minBrick.z,
              m_worldBounds.maxBrick.z);
-    if (m_world->allocatedCount() == m_world->capacity()) {
-        LOG_WARN("The brick pool is full: the requested radius did not fit the budget");
-    }
 
     auto r = uploadWorldBuffer(m_worldTopGrid, m_world->topGridData().data(),
                                m_world->topGridData().size_bytes(), "world top grid");

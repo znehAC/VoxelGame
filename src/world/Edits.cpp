@@ -57,6 +57,7 @@ Result<void> Edits::apply(std::span<const VoxelEdit> batch, EditOrigin origin) {
 
     std::vector<TouchedBrick> touched;
     touched.reserve(4);
+    const std::size_t evictionsBefore = m_world.contentEvictions();
     for (const VoxelEdit &edit : batch) {
         const BrickCoord64 brick = worldToBrick64(edit.x, edit.y, edit.z);
         BrickIndex index = kBrickEmpty;
@@ -69,9 +70,16 @@ Result<void> Edits::apply(std::span<const VoxelEdit> batch, EditOrigin origin) {
         if (index == kBrickEmpty) {
             index = m_world.ensureBrickForWrite(brick);
             if (index == kBrickEmpty) {
-                // Pool exhausted: the journal block is ahead of the store, which
-                // a replay of that block would also hit. Nothing was published.
-                return std::unexpected(ErrorCode::OutOfMemory);
+                // No page slot was left. During generation the world simply does
+                // not fit the budget (D11); an edit cannot allocate (pool full).
+                return std::unexpected(origin == EditOrigin::Generation ? ErrorCode::WorldDoesNotFit
+                                                                        : ErrorCode::OutOfMemory);
+            }
+            if (origin == EditOrigin::Generation && m_world.contentEvictions() != evictionsBefore) {
+                // The page ring aliased and dropped a page that had revealed
+                // terrain: generation must never lose world content (D11). An
+                // Origin::Edit eviction is normal (D8).
+                return std::unexpected(ErrorCode::WorldDoesNotFit);
             }
             touched.push_back(TouchedBrick{brick, index});
         }

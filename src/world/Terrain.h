@@ -6,6 +6,7 @@
 // `terrainHash()` usable as a regression check.
 
 #include "core/Base.h"
+#include "core/Error.h"
 #include "world/BrickMap.h"
 
 namespace ara {
@@ -36,11 +37,20 @@ struct TerrainParams {
 
 // Fills `map` with a heightmap: solid below the surface (grass on top, dirt for
 // the next two voxels, stone below), air above. Bricks are generated one at a
-// time through beginGeneration()/setVoxel()/revealPending(), so a brick is never
-// visible half generated — and the generator never calls allocate().
+// time through Edits (Origin::Generation, one batch per brick), so a brick is
+// never visible half generated — and the generator never allocates a brick
+// outside a page.
 //
-// Returns the inclusive AABB of the bricks actually generated.
-TerrainBounds generateTerrain(BrickMap &map, TerrainParams params);
+// Returns the inclusive AABB of the bricks actually generated, or
+// WorldDoesNotFit when the requested world needs more 32^3 pages than the pool
+// holds (it would evict revealed terrain, D11): the caller fails the boot
+// instead of keeping a silently truncated world.
+Result<TerrainBounds> generateTerrain(BrickMap &map, TerrainParams params);
+
+// Number of 32^3 pages a generation of `params` covers: the page AABB of the
+// bricks it can produce. It is the "pages requested" side of the boot message
+// when generateTerrain() does not fit the pool.
+std::size_t terrainPages(const TerrainParams &params);
 
 // Stable 64-bit hash (FNV-1a) of the resident world content: for every page
 // with at least one published brick, its coordinate and page hash, in (x,y,z)

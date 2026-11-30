@@ -28,6 +28,8 @@ const char *errorString(ErrorCode code) {
         return "Coordinate out of range";
     case ErrorCode::OutOfMemory:
         return "Out of page pool memory";
+    case ErrorCode::WorldDoesNotFit:
+        return "World does not fit the page pool";
     case ErrorCode::ReadbackFailed:
         return "GPU readback failed";
     case ErrorCode::CaptureFailed:

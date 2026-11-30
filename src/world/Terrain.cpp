@@ -57,7 +57,7 @@ u16 materialAtDepth(i32 depth) {
 
 } // namespace
 
-TerrainBounds generateTerrain(BrickMap &map, TerrainParams params) {
+Result<TerrainBounds> generateTerrain(BrickMap &map, TerrainParams params) {
     const i32 radius = std::max(params.radiusBricks, 0);
     Edits edits(map, nullptr); // generation is never journaled (D9)
 
@@ -92,9 +92,10 @@ TerrainBounds generateTerrain(BrickMap &map, TerrainParams params) {
                 }
                 const IVec3 brickCoord{bx, by, bz};
                 if (map.beginGeneration(brickCoord) == kBrickEmpty) {
-                    // Pool exhausted, or the slot is already taken (the top grid
-                    // is a 128-wide ring: opposite edges of a large radius alias).
-                    continue;
+                    // The page pool cannot hold this generation: either the ring
+                    // aliases a page that already has content or no slot is left.
+                    // Fail closed instead of truncating the world (D11).
+                    return std::unexpected(ErrorCode::WorldDoesNotFit);
                 }
                 std::vector<VoxelEdit> voxels;
                 voxels.reserve(kBrickVolume);
@@ -115,9 +116,9 @@ TerrainBounds generateTerrain(BrickMap &map, TerrainParams params) {
                 }
                 // One batch per brick, same content; apply() publishes the brick
                 // before the next one starts, so no reader ever sees half a brick.
-                if (!edits.apply(voxels, EditOrigin::Generation)) {
-                    map.release(brickCoord);
-                    continue;
+                const auto applied = edits.apply(voxels, EditOrigin::Generation);
+                if (!applied) {
+                    return std::unexpected(applied.error());
                 }
 
                 boundsMin = IVec3{std::min(boundsMin.x, bx), std::min(boundsMin.y, by),
@@ -134,6 +135,20 @@ TerrainBounds generateTerrain(BrickMap &map, TerrainParams params) {
         bounds.maxBrick = boundsMax;
     }
     return bounds;
+}
+
+std::size_t terrainPages(const TerrainParams &params) {
+    const i32 radius = std::max(params.radiusBricks, 0);
+    const auto pagesOnAxis = [](i32 firstBrick, i32 lastBrickExclusive) -> std::size_t {
+        if (lastBrickExclusive <= firstBrick) {
+            return 0;
+        }
+        const i32 firstPage = floorDiv(firstBrick, kPageBricksPerAxis);
+        const i32 lastPage = floorDiv(lastBrickExclusive - 1, kPageBricksPerAxis);
+        return static_cast<std::size_t>(lastPage - firstPage + 1);
+    };
+    const std::size_t horizontal = pagesOnAxis(-radius, radius);
+    return horizontal * horizontal * pagesOnAxis(0, kBricksPerColumn);
 }
 
 u64 terrainHash(const BrickMap &map) {

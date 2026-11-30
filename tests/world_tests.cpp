@@ -38,6 +38,14 @@ void check(bool condition, const char *expression, const char *file, int line) {
 using ara::BrickMap;
 using ara::PackedVoxel;
 
+// generateTerrain() returns Result<TerrainBounds> (D11). The happy-path cases
+// unwrap it here; the failure cases call ara::generateTerrain() directly.
+ara::TerrainBounds generateOrFail(BrickMap &map, ara::TerrainParams params) {
+    const auto generated = ara::generateTerrain(map, params);
+    CHECK(generated.has_value());
+    return generated.value_or(ara::TerrainBounds{});
+}
+
 // In-memory journal sink: keeps the encoded blocks and the records, so a test
 // can decode the format and replay the live world.
 class MemorySink final : public ara::JournalSink {
@@ -319,8 +327,8 @@ void terrainDeterministic() {
     const std::size_t budget = std::size_t{1} << 20; // ~950 bricks, plenty for radius 3
     BrickMap a(ara::BrickMap::bricksForBudget(budget));
     BrickMap b(ara::BrickMap::bricksForBudget(budget));
-    ara::generateTerrain(a, {1, 3});
-    ara::generateTerrain(b, {1, 3});
+    generateOrFail(a, {1, 3});
+    generateOrFail(b, {1, 3});
 
     CHECK(a.allocatedCount() > 0);
     CHECK(a.allocatedCount() == b.allocatedCount());
@@ -341,8 +349,8 @@ void terrainSeedDiffers() {
     const std::size_t budget = std::size_t{1} << 20;
     BrickMap a(ara::BrickMap::bricksForBudget(budget));
     BrickMap b(ara::BrickMap::bricksForBudget(budget));
-    ara::generateTerrain(a, {1, 3});
-    ara::generateTerrain(b, {2, 3});
+    generateOrFail(a, {1, 3});
+    generateOrFail(b, {2, 3});
 
     CHECK(ara::terrainHash(a) != ara::terrainHash(b));
 
@@ -364,7 +372,7 @@ void terrainRadiusBounds() {
     constexpr i32 kRadius = 2;  // half-open: x/z in [-2, 2)
     constexpr i32 kBricksY = 4; // the heightmap fits in brick layers 0..3
     BrickMap map(4096);
-    const ara::TerrainBounds bounds = ara::generateTerrain(map, {9, kRadius});
+    const ara::TerrainBounds bounds = generateOrFail(map, {9, kRadius});
     CHECK(map.allocatedCount() > 0);
     CHECK(!bounds.empty());
 
@@ -418,7 +426,7 @@ void allocatePendingCoord() {
 void terrainRadiusHalfopen() {
     constexpr i32 kRadius = 3;
     BrickMap map(4096);
-    const ara::TerrainBounds bounds = ara::generateTerrain(map, {1, kRadius});
+    const ara::TerrainBounds bounds = generateOrFail(map, {1, kRadius});
     CHECK(!bounds.empty());
     CHECK(bounds.minBrick.x == -kRadius);
     CHECK(bounds.minBrick.z == -kRadius);
@@ -439,7 +447,7 @@ void terrainRadiusHalfopen() {
 void terrainBounds() {
     constexpr i32 kRadius = 3;
     BrickMap map(4096);
-    const ara::TerrainBounds bounds = ara::generateTerrain(map, {7, kRadius});
+    const ara::TerrainBounds bounds = generateOrFail(map, {7, kRadius});
 
     // Recompute the AABB the slow way and compare.
     IVec3 minBrick{1000, 1000, 1000};
@@ -470,7 +478,7 @@ void terrainBounds() {
 // 22. A ray dropped onto the terrain stops at the first solid voxel.
 void raycastHitsTerrain() {
     BrickMap map(4096);
-    const ara::TerrainBounds bounds = ara::generateTerrain(map, {1, 4});
+    const ara::TerrainBounds bounds = generateOrFail(map, {1, 4});
     CHECK(!bounds.empty());
 
     const ara::RaycastHit hit =
@@ -489,7 +497,7 @@ void raycastHitsTerrain() {
 // 23. Rays that leave the terrain (up, or past maxDistance) miss.
 void raycastMissesSky() {
     BrickMap map(4096);
-    const ara::TerrainBounds bounds = ara::generateTerrain(map, {1, 4});
+    const ara::TerrainBounds bounds = generateOrFail(map, {1, 4});
 
     CHECK(!ara::raycastWorld(map, bounds, Vec3{0.0f, 5.0f, 0.0f}, Vec3{0.0f, 1.0f, 0.0f}, 100.0f)
                .hit);
@@ -507,7 +515,7 @@ void raycastMissesSky() {
 void raycastBounds() {
     constexpr i32 kRadius = 4;
     BrickMap map(4096);
-    const ara::TerrainBounds bounds = ara::generateTerrain(map, {1, kRadius});
+    const ara::TerrainBounds bounds = generateOrFail(map, {1, kRadius});
     CHECK(!bounds.empty());
 
     // x = 128 bricks wraps onto slot 0 in the 128-wide ring, where terrain lives.
@@ -595,8 +603,8 @@ void pageHashSlotIndependent() {
 void worldHashCapacityIndependent() {
     BrickMap small(4096);
     BrickMap large(8192);
-    ara::generateTerrain(small, {1, 3});
-    ara::generateTerrain(large, {1, 3});
+    generateOrFail(small, {1, 3});
+    generateOrFail(large, {1, 3});
     CHECK(small.allocatedCount() > 0);
     CHECK(small.allocatedCount() == large.allocatedCount());
     CHECK(ara::terrainHash(small) == ara::terrainHash(large));
@@ -605,7 +613,7 @@ void worldHashCapacityIndependent() {
 // 30. One changed voxel changes the world hash.
 void worldHashOneVoxel() {
     BrickMap map(4096);
-    ara::generateTerrain(map, {1, 3});
+    generateOrFail(map, {1, 3});
     const u64 before = ara::terrainHash(map);
     CHECK(!map.voxelAt(IVec3{0, 1, 0}).isAir());
     PackedVoxel stone;
@@ -650,7 +658,7 @@ void journalRoundtrip() {
 // 32. A failing sink aborts the apply with no mutation at all.
 void journalSinkFailureAborts() {
     BrickMap map(4096);
-    ara::generateTerrain(map, {1, 3});
+    generateOrFail(map, {1, 3});
     const u64 before = ara::terrainHash(map);
     FailingSink sink;
     ara::Edits edits(map, &sink);
@@ -664,7 +672,7 @@ void journalSinkFailureAborts() {
 // 33. The batch is validated before the store is touched.
 void editsRejectOutOfRange() {
     BrickMap map(4096);
-    ara::generateTerrain(map, {1, 3});
+    generateOrFail(map, {1, 3});
     const u64 before = ara::terrainHash(map);
     MemorySink sink;
     ara::Edits edits(map, &sink);
@@ -678,7 +686,7 @@ void editsRejectOutOfRange() {
 // 34. Replaying the journal over the seed rebuilds the live world.
 void replayMatchesLive() {
     BrickMap live(4096);
-    ara::generateTerrain(live, {7, 3});
+    generateOrFail(live, {7, 3});
     MemorySink sink;
     ara::Edits edits(live, &sink);
     const std::array<ara::VoxelEdit, 3> batch{
@@ -708,7 +716,7 @@ void replayMatchesLive() {
 // 35. Replay fails closed when the block sequence is out of order.
 void replayRejectsOrder() {
     BrickMap live(4096);
-    ara::generateTerrain(live, {7, 3});
+    generateOrFail(live, {7, 3});
     MemorySink sink;
     ara::Edits edits(live, &sink);
     const std::array<ara::VoxelEdit, 1> first{ara::VoxelEdit{0, 1, 0, 5}};
@@ -727,7 +735,7 @@ void replayRejectsOrder() {
 void worldHashOrderMatters() {
     const auto build = [](bool stoneFirst) {
         BrickMap map(4096);
-        ara::generateTerrain(map, {1, 3});
+        generateOrFail(map, {1, 3});
         MemorySink sink;
         ara::Edits edits(map, &sink);
         std::array<ara::VoxelEdit, 2> batch{ara::VoxelEdit{0, 1, 0, 5}, ara::VoxelEdit{0, 1, 0, 0}};
@@ -738,6 +746,55 @@ void worldHashOrderMatters() {
         return ara::terrainHash(map);
     };
     CHECK(build(true) != build(false));
+}
+
+// 37. A generation that does not fit the page pool is an error, never a
+//     silently truncated world (D11).
+void terrainDoesNotFit() {
+    // 4 pages = 256 bricks; radius 8 spans 4 x 4 x 1 = 16 pages.
+    BrickMap map(256);
+    CHECK(map.capacityPages() == 4);
+    CHECK(ara::terrainPages({1, 8}) == 16);
+    const auto generated = ara::generateTerrain(map, {1, 8});
+    CHECK(!generated.has_value());
+    CHECK(generated.error() == ErrorCode::WorldDoesNotFit);
+    CHECK(map.contentEvictions() == 0); // failed on exhaustion, not on an alias
+}
+
+// 38. A world that fits the pool exactly is generated without evicting any page
+//     that held revealed terrain, and the page count is terrainPages().
+void terrainFitsWithoutEvictions() {
+    constexpr i32 kRadius = 16; // 8 x 8 x 1 = 64 pages, exactly the pool below
+    BrickMap map(4096);         // 4096 bricks = 64 pages
+    CHECK(map.capacityPages() == 64);
+    CHECK(ara::terrainPages({1, kRadius}) == 64);
+    const auto generated = ara::generateTerrain(map, {1, kRadius});
+    CHECK(generated.has_value());
+    CHECK(!generated->empty());
+    CHECK(map.contentEvictions() == 0);
+    CHECK(map.pagesResident() == 64);
+    CHECK(map.allocatedCount() > 0);
+    // The boot numbers: 256 MiB and the default radius.
+    CHECK(BrickMap::bricksForBudget(std::size_t{256} << 20) == 243136);
+    CHECK(ara::terrainPages({1, 64}) == 1024);
+}
+
+// 39. An Origin::Edit eviction is a normal eviction (D8), not a failure.
+void editEvictsWithoutError() {
+    BrickMap map(128); // two pages
+    MemorySink sink;
+    ara::Edits edits(map, &sink);
+    const std::array<ara::VoxelEdit, 1> first{ara::VoxelEdit{1, 1, 1, 5}};
+    CHECK(edits.apply(first, ara::EditOrigin::Edit).has_value());
+    CHECK(map.voxelAt(IVec3{1, 1, 1}).id() == 5);
+
+    // Voxel x = 1024 is page x = 32, the same ring cell as page 0: the edit
+    // evicts a page with revealed terrain and still succeeds.
+    const std::array<ara::VoxelEdit, 1> alias{ara::VoxelEdit{1024, 1, 1, 7}};
+    CHECK(edits.apply(alias, ara::EditOrigin::Edit).has_value());
+    CHECK(map.contentEvictions() == 1);
+    CHECK(map.voxelAt(IVec3{1, 1, 1}).isAir());
+    CHECK(map.voxelAt(IVec3{1024, 1, 1}).id() == 7);
 }
 
 struct TestCase {
@@ -784,6 +841,9 @@ constexpr TestCase kTests[] = {
     {"replay-matches-live", replayMatchesLive},
     {"replay-rejects-order", replayRejectsOrder},
     {"world-hash-order-matters", worldHashOrderMatters},
+    {"terrain-does-not-fit", terrainDoesNotFit},
+    {"terrain-fits-without-evictions", terrainFitsWithoutEvictions},
+    {"edit-evicts-without-error", editEvictsWithoutError},
 };
 
 } // namespace
