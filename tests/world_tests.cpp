@@ -6,10 +6,13 @@
 
 #include "world/BrickMap.h"
 #include "world/Morton.h"
+#include "world/Raycast.h"
 #include "world/Terrain.h"
 #include "world/Voxel.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -312,20 +315,21 @@ void terrainSeedDiffers() {
     CHECK(differences > 0);
 }
 
-// 18. Nothing is generated (or left pending) outside the requested brick radius.
+// 18. Nothing is generated (or left pending) outside the half-open brick radius.
 void terrainRadiusBounds() {
-    constexpr i32 kRadius = 2;
+    constexpr i32 kRadius = 2;  // half-open: x/z in [-2, 2)
     constexpr i32 kBricksY = 4; // the heightmap fits in brick layers 0..3
     BrickMap map(4096);
-    ara::generateTerrain(map, {9, kRadius});
+    const ara::TerrainBounds bounds = ara::generateTerrain(map, {9, kRadius});
     CHECK(map.allocatedCount() > 0);
+    CHECK(!bounds.empty());
 
     std::size_t resident = 0;
     for (i32 bz = -kRadius - 2; bz <= kRadius + 2; ++bz) {
         for (i32 bx = -kRadius - 2; bx <= kRadius + 2; ++bx) {
             for (i32 by = -1; by <= kBricksY; ++by) {
-                const bool inside = bx >= -kRadius && bx <= kRadius && bz >= -kRadius &&
-                                    bz <= kRadius && by >= 0 && by < kBricksY;
+                const bool inside = bx >= -kRadius && bx < kRadius && bz >= -kRadius &&
+                                    bz < kRadius && by >= 0 && by < kBricksY;
                 const BrickIndex index = map.brickAt(IVec3{bx, by, bz});
                 if (inside) {
                     if (index != ara::kBrickEmpty) {
@@ -339,6 +343,11 @@ void terrainRadiusBounds() {
     }
     CHECK(resident == map.allocatedCount()); // every resident brick is inside the radius
     CHECK(map.brickAt(IVec3{0, 0, 0}) != ara::kBrickEmpty); // and they were all revealed
+    // The half-open ring has no +R column: it used to inherit the -R terrain.
+    CHECK(map.brickAt(IVec3{kRadius, 0, 0}) == ara::kBrickEmpty);
+    CHECK(map.brickAt(IVec3{0, 0, kRadius}) == ara::kBrickEmpty);
+    CHECK(map.brickAt(IVec3{-kRadius, 0, 0}) != ara::kBrickEmpty);
+    CHECK(map.brickAt(IVec3{0, 0, -kRadius}) != ara::kBrickEmpty);
 }
 
 // 19. allocate() refuses a slot a pending (unrevealed) brick already owns.
@@ -357,6 +366,114 @@ void allocatePendingCoord() {
     CHECK(map.allocate(IVec3{0, 0, 0}) == ara::kBrickEmpty); // published already
     CHECK(map.allocate(IVec3{8, 0, 0}) != ara::kBrickEmpty); // a free slot still works
     CHECK(map.allocatedCount() == 2);
+}
+
+// 20. The radius is half-open on x and z: [-R, R) leaves the +R column empty.
+void terrainRadiusHalfopen() {
+    constexpr i32 kRadius = 3;
+    BrickMap map(4096);
+    const ara::TerrainBounds bounds = ara::generateTerrain(map, {1, kRadius});
+    CHECK(!bounds.empty());
+    CHECK(bounds.minBrick.x == -kRadius);
+    CHECK(bounds.minBrick.z == -kRadius);
+    CHECK(bounds.maxBrick.x == kRadius - 1);
+    CHECK(bounds.maxBrick.z == kRadius - 1);
+
+    // The whole +R column and row are air: nothing aliases the -R side.
+    for (i32 by = 0; by < 8; ++by) {
+        CHECK(map.brickAt(IVec3{kRadius, by, 0}) == ara::kBrickEmpty);
+        CHECK(map.brickAt(IVec3{0, by, kRadius}) == ara::kBrickEmpty);
+        CHECK(map.brickAt(IVec3{kRadius, by, kRadius}) == ara::kBrickEmpty);
+    }
+    // And the -R side is real terrain.
+    CHECK(map.brickAt(IVec3{-kRadius, 0, 0}) != ara::kBrickEmpty);
+}
+
+// 21. generateTerrain() returns the exact inclusive AABB of the published bricks.
+void terrainBounds() {
+    constexpr i32 kRadius = 3;
+    BrickMap map(4096);
+    const ara::TerrainBounds bounds = ara::generateTerrain(map, {7, kRadius});
+
+    // Recompute the AABB the slow way and compare.
+    IVec3 minBrick{1000, 1000, 1000};
+    IVec3 maxBrick{-1000, -1000, -1000};
+    std::size_t resident = 0;
+    for (i32 bz = -kRadius - 1; bz <= kRadius + 1; ++bz) {
+        for (i32 bx = -kRadius - 1; bx <= kRadius + 1; ++bx) {
+            for (i32 by = -1; by <= 8; ++by) {
+                if (map.brickAt(IVec3{bx, by, bz}) == ara::kBrickEmpty) {
+                    continue;
+                }
+                ++resident;
+                minBrick = IVec3{std::min(minBrick.x, bx), std::min(minBrick.y, by),
+                                 std::min(minBrick.z, bz)};
+                maxBrick = IVec3{std::max(maxBrick.x, bx), std::max(maxBrick.y, by),
+                                 std::max(maxBrick.z, bz)};
+            }
+        }
+    }
+    CHECK(resident == map.allocatedCount());
+    CHECK(bounds.minBrick.x == minBrick.x && bounds.minBrick.y == minBrick.y &&
+          bounds.minBrick.z == minBrick.z);
+    CHECK(bounds.maxBrick.x == maxBrick.x && bounds.maxBrick.y == maxBrick.y &&
+          bounds.maxBrick.z == maxBrick.z);
+    CHECK(bounds.maxBrick.y >= 0); // there is ground under y = 0
+}
+
+// 22. A ray dropped onto the terrain stops at the first solid voxel.
+void raycastHitsTerrain() {
+    BrickMap map(4096);
+    const ara::TerrainBounds bounds = ara::generateTerrain(map, {1, 4});
+    CHECK(!bounds.empty());
+
+    const ara::RaycastHit hit =
+        ara::raycastWorld(map, bounds, Vec3{0.0f, 5.0f, 0.0f}, Vec3{0.0f, -1.0f, 0.0f}, 100.0f);
+    CHECK(hit.hit);
+    CHECK(hit.material == ara::kVoxelGrass || hit.material == ara::kVoxelDirt ||
+          hit.material == ara::kVoxelStone);
+    CHECK(!map.voxelAt(hit.voxel).isAir());
+    CHECK(map.voxelAt(hit.voxel + IVec3{0, 1, 0}).isAir()); // it is the top of the column
+    CHECK(hit.face == 2);                                   // entered through the +Y face
+    // t is euclidean from the origin: 5 m down to the top of the voxel.
+    const f32 expected = 5.0f - static_cast<f32>(hit.voxel.y + 1) * ara::kVoxelSize;
+    CHECK(std::abs(hit.t - expected) < 1e-3f);
+}
+
+// 23. Rays that leave the terrain (up, or past maxDistance) miss.
+void raycastMissesSky() {
+    BrickMap map(4096);
+    const ara::TerrainBounds bounds = ara::generateTerrain(map, {1, 4});
+
+    CHECK(!ara::raycastWorld(map, bounds, Vec3{0.0f, 5.0f, 0.0f}, Vec3{0.0f, 1.0f, 0.0f}, 100.0f)
+               .hit);
+    // Straight down but stopped before the ground.
+    CHECK(
+        !ara::raycastWorld(map, bounds, Vec3{0.0f, 5.0f, 0.0f}, Vec3{0.0f, -1.0f, 0.0f}, 0.1f).hit);
+    // Zero direction and zero distance are misses, not hits at the origin.
+    CHECK(!ara::raycastWorld(map, bounds, Vec3{0.0f, 5.0f, 0.0f}, Vec3{0.0f}, 100.0f).hit);
+    CHECK(
+        !ara::raycastWorld(map, bounds, Vec3{0.0f, 5.0f, 0.0f}, Vec3{0.0f, -1.0f, 0.0f}, 0.0f).hit);
+}
+
+// 24. The AABB clip happens before the top grid: a ray outside the loaded world
+// misses instead of reading the terrain of the wrapped opposite edge.
+void raycastBounds() {
+    constexpr i32 kRadius = 4;
+    BrickMap map(4096);
+    const ara::TerrainBounds bounds = ara::generateTerrain(map, {1, kRadius});
+    CHECK(!bounds.empty());
+
+    // x = 128 bricks wraps onto slot 0 in the 128-wide ring, where terrain lives.
+    const f32 wrappedX = 128.0f * static_cast<f32>(ara::kBrickSize) * ara::kVoxelSize; // 51.2 m
+    CHECK(map.brickAt(IVec3{128, 0, 0}) != ara::kBrickEmpty); // the slot is occupied...
+    const ara::RaycastHit outside =
+        ara::raycastWorld(map, bounds, Vec3{wrappedX, 5.0f, 0.0f}, Vec3{0.0f, -1.0f, 0.0f}, 100.0f);
+    CHECK(!outside.hit); // ...but the world bounds say it is outside
+
+    // Inside the AABB the same ray still hits.
+    CHECK(ara::raycastWorld(map, bounds, Vec3{0.0f, 5.0f, 0.0f}, Vec3{0.0f, -1.0f, 0.0f}, 100.0f)
+              .hit);
 }
 
 struct TestCase {
@@ -386,6 +503,11 @@ constexpr TestCase kTests[] = {
     {"terrain-seed-differs", terrainSeedDiffers},
     {"terrain-radius-bounds", terrainRadiusBounds},
     {"allocate-pending-coord", allocatePendingCoord},
+    {"terrain-radius-halfopen", terrainRadiusHalfopen},
+    {"terrain-bounds", terrainBounds},
+    {"raycast-hits-terrain", raycastHitsTerrain},
+    {"raycast-misses-sky", raycastMissesSky},
+    {"raycast-bounds", raycastBounds},
 };
 
 } // namespace

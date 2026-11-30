@@ -30,6 +30,11 @@ set(ara_world_cases
     terrain-seed-differs
     terrain-radius-bounds
     allocate-pending-coord
+    terrain-radius-halfopen
+    terrain-bounds
+    raycast-hits-terrain
+    raycast-misses-sky
+    raycast-bounds
 )
 foreach(case IN LISTS ara_world_cases)
     add_test(NAME "ara-world.${case}" COMMAND ara-world-tests "${case}")

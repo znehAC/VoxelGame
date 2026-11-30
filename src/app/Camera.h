@@ -4,6 +4,10 @@
 // Deliberately tiny: position plus two Euler angles, no input, no smoothing.
 // An agent frames a shot with the MCP `camera.set` tool, so the same numbers
 // always produce the same image — which is what the golden capture relies on.
+//
+// Angles follow a right-handed rotation about +Y: yaw 0 looks down -Z, +90°
+// looks down -X (counter-clockwise seen from above). Pitch is a rotation about
+// the camera's right axis, +90° straight up.
 
 #include "core/Types.h"
 
@@ -26,7 +30,9 @@ struct Camera {
     [[nodiscard]] Vec3 forward() const {
         const f32 pitchRad = glm::radians(std::clamp(pitch, -89.0f, 89.0f));
         const f32 yawRad = glm::radians(yaw);
-        return Vec3{std::cos(pitchRad) * std::sin(yawRad), std::sin(pitchRad),
+        // R_y(yaw) * R_x(pitch) * (0,0,-1): a right-handed rotation about +Y, so
+        // +90° yaw turns the view from -Z to -X.
+        return Vec3{-std::cos(pitchRad) * std::sin(yawRad), std::sin(pitchRad),
                     -std::cos(pitchRad) * std::cos(yawRad)};
     }
 

@@ -55,11 +55,20 @@ u16 materialAtDepth(i32 depth) {
 
 } // namespace
 
-void generateTerrain(BrickMap &map, TerrainParams params) {
+TerrainBounds generateTerrain(BrickMap &map, TerrainParams params) {
     const i32 radius = std::max(params.radiusBricks, 0);
 
-    for (i32 bz = -radius; bz <= radius; ++bz) {
-        for (i32 bx = -radius; bx <= radius; ++bx) {
+    // Accumulated over the bricks actually published, so the AABB never claims a
+    // brick that a full pool or a ring collision kept out.
+    constexpr i32 kSentinelMin = 0x7FFFFFFF;
+    constexpr i32 kSentinelMax = -0x7FFFFFFF;
+    IVec3 boundsMin{kSentinelMin, kSentinelMin, kSentinelMin};
+    IVec3 boundsMax{kSentinelMax, kSentinelMax, kSentinelMax};
+
+    // Half-open on x and z: [-R, R). At R = 64 that is exactly the 128-wide top
+    // grid, so no brick inherits the terrain of the opposite edge.
+    for (i32 bz = -radius; bz < radius; ++bz) {
+        for (i32 bx = -radius; bx < radius; ++bx) {
             // The 8x8 column heights of this brick footprint, computed once per
             // brick instead of once per voxel (8 hashes per column, 64 per brick).
             i32 heights[kBrickSize][kBrickSize];
@@ -102,9 +111,21 @@ void generateTerrain(BrickMap &map, TerrainParams params) {
                 // Publish this brick before starting the next one: the pending
                 // list stays one entry long, and no reader ever sees half a brick.
                 map.revealPending();
+
+                boundsMin = IVec3{std::min(boundsMin.x, bx), std::min(boundsMin.y, by),
+                                  std::min(boundsMin.z, bz)};
+                boundsMax = IVec3{std::max(boundsMax.x, bx), std::max(boundsMax.y, by),
+                                  std::max(boundsMax.z, bz)};
             }
         }
     }
+
+    TerrainBounds bounds;
+    if (boundsMax.x >= boundsMin.x && boundsMax.y >= boundsMin.y && boundsMax.z >= boundsMin.z) {
+        bounds.minBrick = boundsMin;
+        bounds.maxBrick = boundsMax;
+    }
+    return bounds;
 }
 
 u64 terrainHash(const BrickMap &map) {
