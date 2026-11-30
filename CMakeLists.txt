@@ -17,3 +17,7 @@ include(ShaderBuild)
 
 # ── Subdirectories ─────────────────────────────────────────────────────
 add_subdirectory(src)
+
+# ── Tests (CPU-only; CI wiring is card #40) ────────────────────────────
+enable_testing()
+add_subdirectory(tests)
