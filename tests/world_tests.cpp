@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cstdio>
+#include <cstring>
 
 namespace {
 
@@ -265,25 +266,47 @@ void topGridRingAliases() {
     CHECK(map.brickAt(IVec3{ara::kTopGridSize - 1, 0, 0}) == index);
 }
 
+struct TestCase {
+    const char *name;
+    void (*run)();
+};
+
+// Each case is addressable by name, so ctest reports one test per case
+// (`ara-world-tests <name>`); with no argument the binary runs them all.
+constexpr TestCase kTests[] = {
+    {"top-grid-index-positive", topGridIndexPositive},
+    {"top-grid-index-wraps-negative", topGridIndexWrapsNegative},
+    {"top-grid-index-wraps-overflow", topGridIndexWrapsOverflow},
+    {"top-grid-index-negative-all-axes", topGridIndexNegativeAllAxes},
+    {"top-grid-index-bounds", topGridIndexBounds},
+    {"world-to-brick-and-local-roundtrip", worldToBrickAndLocalRoundtrip},
+    {"morton-range", mortonRange},
+    {"morton-inverse-roundtrip", mortonInverseRoundtrip},
+    {"brick-bytes-account", brickBytesAccount},
+    {"voxel-packing", voxelPacking},
+    {"voxel-word-and-occupancy", voxelWordAndOccupancy},
+    {"eviction-keeps-pool-until-reuse", evictionKeepsPoolUntilReuse},
+    {"deferred-reveal", deferredReveal},
+    {"pool-exhaustion", poolExhaustion},
+    {"top-grid-ring-aliases", topGridRingAliases},
+};
+
 } // namespace
 
-int main() {
-    topGridIndexPositive();
-    topGridIndexWrapsNegative();
-    topGridIndexWrapsOverflow();
-    topGridIndexNegativeAllAxes();
-    topGridIndexBounds();
-    worldToBrickAndLocalRoundtrip();
-    mortonRange();
-    mortonInverseRoundtrip();
-    brickBytesAccount();
-    voxelPacking();
-    voxelWordAndOccupancy();
-    evictionKeepsPoolUntilReuse();
-    deferredReveal();
-    poolExhaustion();
-    topGridRingAliases();
+int main(int argc, char **argv) {
+    int ran = 0;
+    for (const TestCase &test : kTests) {
+        if (argc > 1 && std::strcmp(argv[1], test.name) != 0) {
+            continue;
+        }
+        test.run();
+        ++ran;
+    }
 
+    if (ran == 0) {
+        std::fprintf(stderr, "ara-world: no test named '%s'\n", argv[1]);
+        return 2;
+    }
     if (g_failures != 0) {
         std::fprintf(stderr, "ara-world: %d check(s) failed\n", g_failures);
         return 1;
