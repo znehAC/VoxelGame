@@ -10,14 +10,16 @@
 //   Edit       — a durable edit; the block is written to the injected sink
 //                before the voxels change (write-ahead).
 //
-// An apply runs in three phases: reserve the bricks (the only fallible step),
-// write the journal block (Origin::Edit only), then commit the voxels. A batch
-// that fails in the first two phases leaves the store's voxel content and the
-// journal untouched and does not consume a sequence number, so the sink never
-// holds a record of an edit that did not happen and never repeats a seq. The
-// whole batch is validated before any of that. Touched bricks are published
-// together at the end, like revealPending(), so a brick never shows up half
-// edited.
+// An apply runs in three phases: (1) plan — a read-only pass that proves every
+// brick of the batch can be reserved without allocating or evicting anything,
+// the only fallible step; (2) write the journal block (Origin::Edit only), and
+// sync it; (3) commit — allocate/evict pages, write the voxels, publish. A batch
+// that returns an error is guaranteed to have changed nothing: no voxel, no
+// page residency and no journal record, and it consumes no sequence number, so
+// the sink never holds a record of an edit that did not happen and never
+// repeats a seq. The whole batch is validated first. Touched bricks are
+// published together at the end, like revealPending(), so a brick never shows
+// up half edited.
 //
 // An Origin::Edit alias eviction is a normal cache eviction (D8) and succeeds;
 // only Origin::Generation fails with WorldDoesNotFit when a page of revealed

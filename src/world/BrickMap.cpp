@@ -209,6 +209,11 @@ BrickIndex BrickMap::pageSlot(PageCoord page) const noexcept {
     return it == m_pageSlots.end() ? kBrickEmpty : it->second;
 }
 
+bool BrickMap::pageHasPublishedContent(PageCoord page) const noexcept {
+    const BrickIndex slot = pageSlot(page);
+    return slot != kBrickEmpty && pageHasPublishedBrick(slot);
+}
+
 bool BrickMap::pageHasPublishedBrick(BrickIndex pageSlotIndex) const noexcept {
     const PageCoord page = m_slotPage[pageSlotIndex];
     for (i32 bz = 0; bz < kPageBricksPerAxis; ++bz) {

@@ -4,6 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
+#include <map>
+#include <optional>
+#include <set>
 
 namespace ara {
 namespace {
@@ -18,18 +22,108 @@ struct TouchedBrick {
     BrickIndex index{kBrickEmpty};
 };
 
-// Reservations made by an apply that is being abandoned: the pending bricks
-// were never published, so dropping them restores the store's voxel content;
-// the pages this apply made resident go back to the pool.
-void dropReservations(BrickMap &world, std::span<const TouchedBrick> bricks,
-                      std::span<const PageCoord> pages) {
-    for (const TouchedBrick &brick : bricks) {
-        world.releaseBrick(brick.coord);
+// Pure, read-only traversal of the page ring and the pool free list. It mirrors
+// what BrickMap::ensureBrickForWrite() does — alias-evict the page holding the
+// ring cell, then take a free slot — so phase 3 (commit) cannot fail. Nothing
+// here changes the store: no page is allocated, no page is evicted, no brick is
+// reserved. That is what lets the journal block land before any mutation.
+class ResidencyPlan {
+  public:
+    explicit ResidencyPlan(const BrickMap &world)
+        : m_world(world), m_freeSlots(world.freePageCount()) {}
+
+    // Whether the brick already exists (published/pending) or this plan will
+    // reserve it. A brick whose page the plan evicts no longer exists.
+    [[nodiscard]] bool exists(BrickCoord64 coord) const {
+        for (const BrickCoord64 &reserved : m_reserved) {
+            if (reserved == coord) {
+                return true;
+            }
+        }
+        const PageCoord page = brickToPage(coord);
+        if (m_evicted.contains(page) || m_added.contains(page)) {
+            return false;
+        }
+        return m_world.findBrickForWrite(coord) != kBrickEmpty;
     }
-    for (const PageCoord &page : pages) {
-        world.releasePage(page);
+
+    // Plan the reservation of `coord`'s brick. Returns an error when it cannot
+    // fit: a full pool (OutOfMemory in edit, WorldDoesNotFit in generation) or,
+    // during generation, an alias eviction of a page with revealed terrain (D11).
+    Result<void> reserve(BrickCoord64 coord, EditOrigin origin) {
+        const PageCoord page = brickToPage(coord);
+        if (!resident(page)) {
+            const std::size_t cell = BrickMap::ringCellIndex(page);
+            const std::optional<PageCoord> occupant = ringOccupant(cell);
+            if (occupant && !(*occupant == page)) {
+                // ensureBrickForWrite evicts the aliasing page before it looks
+                // for a free slot. Generation must never discard revealed
+                // terrain (D11); an Origin::Edit eviction is normal (D8).
+                if (origin == EditOrigin::Generation && hasContent(*occupant)) {
+                    return std::unexpected(ErrorCode::WorldDoesNotFit);
+                }
+                evict(*occupant);
+            }
+            if (m_freeSlots == 0) {
+                return std::unexpected(origin == EditOrigin::Generation ? ErrorCode::WorldDoesNotFit
+                                                                        : ErrorCode::OutOfMemory);
+            }
+            --m_freeSlots;
+            m_added.insert(page);
+            m_ring[cell] = page;
+        }
+        m_reserved.push_back(coord);
+        return {};
     }
-}
+
+  private:
+    [[nodiscard]] bool resident(PageCoord page) const {
+        if (m_added.contains(page)) {
+            return true;
+        }
+        if (m_evicted.contains(page)) {
+            return false;
+        }
+        return m_world.pageSlot(page) != kBrickEmpty;
+    }
+
+    [[nodiscard]] std::optional<PageCoord> ringOccupant(std::size_t cell) const {
+        const auto it = m_ring.find(cell);
+        if (it != m_ring.end()) {
+            return it->second;
+        }
+        if (!m_world.ringCellOccupied(cell)) {
+            return std::nullopt;
+        }
+        return m_world.ringCellPage(cell);
+    }
+
+    [[nodiscard]] bool hasContent(PageCoord page) const {
+        if (m_added.contains(page)) {
+            return false; // allocated by this plan: nothing is published yet
+        }
+        return m_world.pageHasPublishedContent(page);
+    }
+
+    // Mirror BrickMap::evictPage(): the page leaves residency, its slot returns
+    // to the pool and its ring cell is cleared.
+    void evict(PageCoord page) {
+        if (m_evicted.contains(page)) {
+            return;
+        }
+        m_added.erase(page);
+        m_evicted.insert(page);
+        ++m_freeSlots;
+        m_ring[BrickMap::ringCellIndex(page)] = std::nullopt;
+    }
+
+    const BrickMap &m_world;
+    std::size_t m_freeSlots;
+    std::set<PageCoord> m_added;
+    std::set<PageCoord> m_evicted;
+    std::map<std::size_t, std::optional<PageCoord>> m_ring;
+    std::vector<BrickCoord64> m_reserved;
+};
 
 } // namespace
 
@@ -52,20 +146,61 @@ Result<void> Edits::apply(std::span<const VoxelEdit> batch, EditOrigin origin) {
         return std::unexpected(ErrorCode::InvalidArgument);
     }
 
-    // Phase 1 — reserve every brick the batch touches. This is the only part of
-    // the mutation that can run out of room, and it runs before the journal
-    // block: a failure leaves no record for an edit that never happened and does
-    // not consume a sequence number. A reservation is a pending brick, invisible
-    // to readers, so dropping the reservations reverts the store's content.
+    // Phase 1 — plan (pure). Walk the batch the way the commit will, but only
+    // simulate residency: prove every brick can be reserved without allocating,
+    // evicting or consuming a sequence number. This is the only fallible step,
+    // and it runs before the journal block, so a sink failure can never lose a
+    // page that the reservation phase evicted.
+    ResidencyPlan plan(m_world);
+    std::vector<BrickCoord64> seen;
+    seen.reserve(batch.size() < 8 ? batch.size() : 8);
+    for (const VoxelEdit &edit : batch) {
+        const BrickCoord64 coord = worldToBrick64(edit.x, edit.y, edit.z);
+        bool handled = false;
+        for (const BrickCoord64 &candidate : seen) {
+            if (candidate == coord) {
+                handled = true;
+                break;
+            }
+        }
+        if (handled) {
+            continue;
+        }
+        seen.push_back(coord);
+        if (plan.exists(coord)) {
+            continue;
+        }
+        if (auto reserved = plan.reserve(coord, origin); !reserved) {
+            return reserved;
+        }
+    }
+
+    // Phase 2 — write-ahead: the journal block lands (and is synced) before any
+    // voxel changes and before any page is allocated or evicted. A failing sink
+    // returns here with the store exactly as it was and consumes no sequence
+    // number. A sink whose sync fails must not expose the block (see Journal.h).
+    if (origin == EditOrigin::Edit) {
+        std::vector<JournalRecord> records;
+        records.reserve(batch.size());
+        for (const VoxelEdit &edit : batch) {
+            records.push_back(JournalRecord{edit.x, edit.y, edit.z, edit.voxel, m_nextSeq});
+        }
+        if (auto appended = m_sink->append(records); !appended) {
+            return appended;
+        }
+        if (auto synced = m_sink->sync(); !synced) {
+            return synced;
+        }
+    }
+
+    // Phase 3 — commit: the plan proved it fits, so the reservations cannot fail
+    // and the block written in phase 2 always describes a mutation that
+    // happened. Touched bricks are published together, exactly like
+    // revealPending(), so a brick never shows up half edited.
     std::vector<TouchedBrick> touched;
     touched.reserve(4);
-    std::vector<BrickIndex> targets; // the brick of each edit, in batch order
+    std::vector<BrickIndex> targets;
     targets.reserve(batch.size());
-    std::vector<TouchedBrick> createdBricks;
-    createdBricks.reserve(4);
-    std::vector<PageCoord> createdPages;
-    createdPages.reserve(4);
-    const std::size_t evictionsBefore = m_world.contentEvictions();
     for (const VoxelEdit &edit : batch) {
         const BrickCoord64 coord = worldToBrick64(edit.x, edit.y, edit.z);
         BrickIndex index = kBrickEmpty;
@@ -76,60 +211,17 @@ Result<void> Edits::apply(std::span<const VoxelEdit> batch, EditOrigin origin) {
             }
         }
         if (index == kBrickEmpty) {
-            const bool brickExisted = m_world.findBrickForWrite(coord) != kBrickEmpty;
-            const PageCoord page = brickToPage(coord);
-            const bool pageExisted = m_world.pageSlot(page) != kBrickEmpty;
             index = m_world.ensureBrickForWrite(coord);
-            if (index == kBrickEmpty) {
-                // No page slot was left. During generation the world does not fit
-                // the budget (D11); an edit cannot allocate a page (pool full).
-                dropReservations(m_world, createdBricks, createdPages);
-                return std::unexpected(origin == EditOrigin::Generation ? ErrorCode::WorldDoesNotFit
-                                                                        : ErrorCode::OutOfMemory);
-            }
+            assert(index != kBrickEmpty); // phase 1 proved a slot is available
             touched.push_back(TouchedBrick{coord, index});
-            if (!brickExisted) {
-                createdBricks.push_back(TouchedBrick{coord, index});
-            }
-            if (!pageExisted && m_world.pageSlot(page) != kBrickEmpty) {
-                createdPages.push_back(page);
-            }
-            if (origin == EditOrigin::Generation && m_world.contentEvictions() != evictionsBefore) {
-                // The page ring aliased a page that had revealed terrain:
-                // generation must never lose world content (D11). An
-                // Origin::Edit eviction is a normal eviction (D8).
-                dropReservations(m_world, createdBricks, createdPages);
-                return std::unexpected(ErrorCode::WorldDoesNotFit);
-            }
         }
         targets.push_back(index);
     }
 
-    // Phase 2 — write-ahead: the journal block lands (and is synced) before any
-    // voxel changes. A failing sink drops the reservations and returns before
-    // anything was written. A sink whose sync fails must not expose the block
-    // (see Journal.h), so a failed apply never leaves a phantom record.
-    if (origin == EditOrigin::Edit) {
-        std::vector<JournalRecord> records;
-        records.reserve(batch.size());
-        for (const VoxelEdit &edit : batch) {
-            records.push_back(JournalRecord{edit.x, edit.y, edit.z, edit.voxel, m_nextSeq});
-        }
-        if (auto appended = m_sink->append(records); !appended) {
-            dropReservations(m_world, createdBricks, createdPages);
-            return appended;
-        }
-        if (auto synced = m_sink->sync(); !synced) {
-            dropReservations(m_world, createdBricks, createdPages);
-            return synced;
-        }
-    }
-
-    // Phase 3 — commit: the writes cannot fail, so the block written in phase 2
-    // always describes a mutation that happened. Touched bricks are published
-    // together, exactly like revealPending(), so a brick never shows up half
-    // edited.
     for (std::size_t i = 0; i < batch.size(); ++i) {
+        if (targets[i] == kBrickEmpty) {
+            continue; // unreachable: guarded by the assert above
+        }
         const VoxelEdit &edit = batch[i];
         const std::array<i32, 3> local{voxelLocalInBrick(edit.x), voxelLocalInBrick(edit.y),
                                        voxelLocalInBrick(edit.z)};

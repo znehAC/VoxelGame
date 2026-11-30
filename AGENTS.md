@@ -214,7 +214,7 @@ GLFW. Link order matters; keep the dependency direction one-way.
 
 ## Tests
 
-`ctest --preset debug` (or `release`) runs 40 named cases: 39 `ara-world.<case>`
+`ctest --preset debug` (or `release`) runs 45 named cases: 44 `ara-world.<case>`
 against the `ara-world-tests` binary (no GPU, no window) plus
 `ara-app.headless-silent`, which runs the real `ara --headless --frames 1` and
 fails if stderr carries a `VK[` (any level, warnings included) or `VUID` line. Each world case is
@@ -252,9 +252,11 @@ debug and release already differ on a few silhouette pixels (measured: 71 of
 - Writing: `world::Edits` is the single mutation point — a batch of voxels in
   i64 world coordinates (`ara::VoxelEdit`), validated as a whole, with
   `Generation` (not journaled) and `Edit` (write-ahead to a `JournalSink`)
-  origins. An apply reserves the bricks first (the only fallible step), then
-  writes and syncs the journal block, then commits the voxels: a batch that
-  fails before the commit leaves the voxel content and the journal untouched and
+  origins. An apply runs in three phases: (1) plan — a read-only pass that proves
+  every brick fits without allocating or evicting anything, the only fallible
+  step; (2) write and sync the journal block (`Origin::Edit` only); (3) commit —
+  allocate/evict pages, write the voxels, publish. A batch that returns an error
+  changed nothing: no voxel, no page eviction and no journal record, and it
   consumes no sequence number. The journal format (`ARA1`, seq + CRC-32) and
   `decode` live in `src/world/Journal`; the file sink belongs to `src/platform/`
   and does not exist yet. `src/world/` owns the mapping from world coordinates
@@ -267,7 +269,7 @@ debug and release already differ on a few silhouette pixels (measured: 71 of
   right now; the build-time `slangc` step is what feeds the app.
 - `clear_image.slang` is still compiled but nothing binds it any more; the app
   loads `visibility.spv` and `shade.spv`.
-- There are tests (`ctest --preset debug|release`, 42 cases) and two versioned
+- There are tests (`ctest --preset debug|release`, 45 cases) and two versioned
   goldens, but **no CI** yet. The CLI, the headless run, the PNG capture and the
   MCP control surface (`--mcp`: `state.get`, `camera.set`, `raycast`,
   `gbuffer.sample`, `run.frames`, `capture`, `quit`) exist; `world.edit`, `bench.report`, `log.tail`, JSON logs,

@@ -77,6 +77,36 @@ class FailingSink final : public ara::JournalSink {
     Result<void> sync() override { return {}; }
 };
 
+// A sink whose sync() can fail. The block written by append() is buffered and
+// only becomes visible (lands in `committed`) once sync() succeeds — that is the
+// JournalSink contract the file sink will follow (write aside, publish after the
+// flush). A failed sync discards the buffered block, so nothing is exposed and
+// the caller must not have mutated anything either.
+class FlakySyncSink final : public ara::JournalSink {
+  public:
+    Result<void> append(std::span<const ara::JournalRecord> records) override {
+        m_pending.assign(records.begin(), records.end());
+        return {};
+    }
+    Result<void> sync() override {
+        if (m_failSync) {
+            m_pending.clear();
+            return std::unexpected(ErrorCode::InvalidArgument);
+        }
+        ++syncs;
+        m_committed.insert(m_committed.end(), m_pending.begin(), m_pending.end());
+        m_pending.clear();
+        return {};
+    }
+
+    bool m_failSync{true};
+    int syncs{0};
+    std::vector<ara::JournalRecord> m_committed;
+
+  private:
+    std::vector<ara::JournalRecord> m_pending;
+};
+
 // 1. Positive coordinates: row-major x, then y, then z.
 void topGridIndexPositive() {
     const std::size_t grid = static_cast<std::size_t>(ara::kTopGridSize);
@@ -869,6 +899,100 @@ void editsOutOfMemoryKeepsJournal() {
     CHECK(replayed.voxelAt(IVec3{32, 1, 0}).isAir());
 }
 
+// 42. An Origin::Edit that would alias-evict a page with published content and
+//     then fails in the journal must leave the store untouched: nothing is
+//     evicted before the block is durable (commit G), so live == replay(sink).
+void editAliasFailsJournalKeepsStore() {
+    BrickMap live(128); // two pages
+    MemorySink sink;
+    ara::Edits edits(live, &sink);
+    const std::array<ara::VoxelEdit, 1> first{ara::VoxelEdit{1, 1, 1, 5}};
+    CHECK(edits.apply(first, ara::EditOrigin::Edit).has_value());
+    CHECK(live.voxelAt(IVec3{1, 1, 1}).id() == 5);
+
+    const u64 before = ara::terrainHash(live);
+    const std::size_t pagesBefore = live.pagesResident();
+    const std::size_t bricksBefore = live.allocatedCount();
+    CHECK(pagesBefore == 1);
+
+    // Voxel x = 1024 is page x = 32, the same ring cell as page 0: the edit
+    // aliases the page that holds the journaled brick. The sink fails at append,
+    // before any mutation is allowed to happen.
+    FailingSink failing;
+    ara::Edits failingEdits(live, &failing);
+    const std::array<ara::VoxelEdit, 1> alias{ara::VoxelEdit{1024, 1, 1, 7}};
+    CHECK(!failingEdits.apply(alias, ara::EditOrigin::Edit).has_value());
+    CHECK(failingEdits.dirtyPages().empty());
+    CHECK(ara::terrainHash(live) == before);
+    CHECK(live.pagesResident() == pagesBefore);
+    CHECK(live.allocatedCount() == bricksBefore);
+    CHECK(live.voxelAt(IVec3{1, 1, 1}).id() == 5); // the journaled brick survived
+
+    // The successful journal replays to the live store.
+    BrickMap replayed(128);
+    CHECK(ara::replayJournal(replayed, 1, 0, sink.allRecords).has_value());
+    CHECK(ara::terrainHash(replayed) == ara::terrainHash(live));
+    CHECK(replayed.voxelAt(IVec3{1, 1, 1}).id() == 5);
+}
+
+// 43. A sync() failure is handled like an append failure: the block is not
+//     exposed, nothing mutates and no sequence number is consumed (commit G).
+void journalSyncFailureAborts() {
+    BrickMap live(4096);
+    generateOrFail(live, {1, 3});
+    const u64 before = ara::terrainHash(live);
+    FlakySyncSink sink;
+    sink.m_failSync = true;
+    ara::Edits edits(live, &sink);
+    const std::array<ara::VoxelEdit, 1> batch{ara::VoxelEdit{0, 1, 0, 7}};
+    CHECK(!edits.apply(batch, ara::EditOrigin::Edit).has_value());
+    CHECK(edits.dirtyPages().empty());
+    CHECK(ara::terrainHash(live) == before);
+    CHECK(live.voxelAt(IVec3{0, 1, 0}).id() != 7);
+    CHECK(sink.m_committed.empty()); // the block was not exposed
+
+    // The next apply succeeds and its block carries seq 1: the failed apply
+    // consumed no sequence number.
+    sink.m_failSync = false;
+    CHECK(edits.apply(batch, ara::EditOrigin::Edit).has_value());
+    CHECK(sink.syncs == 1);
+    CHECK(sink.m_committed.size() == 1 && sink.m_committed[0].seq == 1);
+    CHECK(live.voxelAt(IVec3{0, 1, 0}).id() == 7);
+
+    BrickMap replayed(4096);
+    CHECK(ara::replayJournal(replayed, 1, 3, sink.m_committed).has_value());
+    CHECK(ara::terrainHash(replayed) == ara::terrainHash(live));
+}
+
+// 44. After a batch fails, the store is still healthy: a later Origin::Edit that
+//     alias-evicts on purpose succeeds (D8) and replay still matches live.
+void editAliasSucceedsAfterFailedEdit() {
+    BrickMap live(128); // two pages
+    MemorySink sink;
+    ara::Edits edits(live, &sink);
+    const std::array<ara::VoxelEdit, 1> first{ara::VoxelEdit{1, 1, 1, 5}};
+    CHECK(edits.apply(first, ara::EditOrigin::Edit).has_value());
+
+    // A batch that would alias page 0 fails at the journal: nothing is evicted.
+    FailingSink failing;
+    ara::Edits failingEdits(live, &failing);
+    const std::array<ara::VoxelEdit, 1> alias{ara::VoxelEdit{1024, 1, 1, 7}};
+    CHECK(!failingEdits.apply(alias, ara::EditOrigin::Edit).has_value());
+    CHECK(live.voxelAt(IVec3{1, 1, 1}).id() == 5);
+
+    // The same edit on the real sink now commits and evicts page 0 normally.
+    CHECK(edits.apply(alias, ara::EditOrigin::Edit).has_value());
+    CHECK(live.contentEvictions() == 1);
+    CHECK(live.voxelAt(IVec3{1, 1, 1}).isAir());
+    CHECK(live.voxelAt(IVec3{1024, 1, 1}).id() == 7);
+
+    BrickMap replayed(128);
+    CHECK(ara::replayJournal(replayed, 1, 0, sink.allRecords).has_value());
+    CHECK(ara::terrainHash(replayed) == ara::terrainHash(live));
+    CHECK(replayed.voxelAt(IVec3{1024, 1, 1}).id() == 7);
+    CHECK(replayed.voxelAt(IVec3{1, 1, 1}).isAir());
+}
+
 struct TestCase {
     const char *name;
     void (*run)();
@@ -918,6 +1042,9 @@ constexpr TestCase kTests[] = {
     {"edit-evicts-without-error", editEvictsWithoutError},
     {"terrain-ring-alias-fails", terrainRingAliasFails},
     {"edits-out-of-memory-keeps-journal", editsOutOfMemoryKeepsJournal},
+    {"edit-alias-fails-journal-keeps-store", editAliasFailsJournalKeepsStore},
+    {"journal-sync-failure-aborts", journalSyncFailureAborts},
+    {"edit-alias-succeeds-after-failed-edit", editAliasSucceedsAfterFailedEdit},
 };
 
 } // namespace

@@ -104,6 +104,9 @@ Result<TerrainBounds> generateTerrain(BrickMap &map, TerrainParams params) {
                     // The page pool cannot hold this generation: either the ring
                     // aliases a page that already has revealed terrain or no slot
                     // is left. Fail closed instead of truncating the world (D11).
+                    // The brick that beginGeneration() reserved (and its page)
+                    // stay pending/resident; the caller discards the whole store
+                    // on failure, so this partial state is never observed.
                     return std::unexpected(ErrorCode::WorldDoesNotFit);
                 }
                 std::vector<VoxelEdit> voxels;

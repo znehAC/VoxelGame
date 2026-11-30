@@ -143,6 +143,28 @@ class BrickMap {
     // Page slot holding `page`, or kBrickEmpty.
     [[nodiscard]] BrickIndex pageSlot(PageCoord page) const noexcept;
 
+    // ── Planning (read-only) ──────────────────────────────────────
+    // These let world::Edits prove a batch fits before it mutates anything, so
+    // no page is evicted (and no brick reserved) ahead of the durable journal
+    // block. They never change the store.
+    //
+    // Ring cell a page maps to in the 32³ page cache (wrap modulo 32).
+    [[nodiscard]] static std::size_t ringCellIndex(PageCoord page) noexcept {
+        return ringPageIndex(page);
+    }
+    // Whether some page currently holds ring cell `cell`.
+    [[nodiscard]] bool ringCellOccupied(std::size_t cell) const noexcept {
+        return m_ringOccupied[cell] != 0;
+    }
+    // Page currently holding ring cell `cell` (call only when occupied).
+    [[nodiscard]] PageCoord ringCellPage(std::size_t cell) const noexcept {
+        return m_ringPage[cell];
+    }
+    // Free page slots left in the pool.
+    [[nodiscard]] std::size_t freePageCount() const noexcept { return m_pageFreeList.size(); }
+    // Whether the page currently holds at least one published brick.
+    [[nodiscard]] bool pageHasPublishedContent(PageCoord page) const noexcept;
+
     // FNV-1a 64 of the page content (occupancy then pool, brick order
     // bx-fastest). Only content: no slot, free list, capacity, access frame,
     // reserved or pending bits. A non-resident page hashes as all-zero content.
