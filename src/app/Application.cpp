@@ -1,4 +1,4 @@
-// ara-engine: application implementation (compute terrain probe into a storage image)
+// ara-engine: application implementation (two-pass compute: visibility into a G-buffer, then shade)
 
 #include "app/Application.h"
 #include "core/Log.h"
@@ -17,9 +17,11 @@
 #include "world/Terrain.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <utility>
 
 // ── Construction / Destruction ────────────────────────────────────────
 
@@ -41,10 +43,13 @@ const char *modeName(RunMode mode) {
 }
 } // namespace
 
+static_assert(Application::kFrameSlots == VulkanContext::kMaxFramesInFlight,
+              "Application::kFrameSlots must match the Vulkan frame ring size");
+
 Result<void> Application::init(const ApplicationConfig &config) {
     m_config = config;
 
-    LOG_INFO("=== Ara Engine: Terrain Probe (%s) ===", modeName(m_config.mode));
+    LOG_INFO("=== Ara Engine: Voxel Terrain (%s) ===", modeName(m_config.mode));
 
     if (!m_config.headless()) {
         auto r = initWindow();
@@ -58,6 +63,9 @@ Result<void> Application::init(const ApplicationConfig &config) {
     if (!r)
         return r;
     r = initOutputImage();
+    if (!r)
+        return r;
+    r = initGbuffers();
     if (!r)
         return r;
     r = initWorld();
@@ -87,26 +95,35 @@ void Application::shutdown() {
     if (m_vulkan && m_vulkan->device()) {
         vkDeviceWaitIdle(m_vulkan->device());
 
-        if (m_computePipeline)
-            vkDestroyPipeline(m_vulkan->device(), m_computePipeline, nullptr);
+        if (m_visibilityPipeline)
+            vkDestroyPipeline(m_vulkan->device(), m_visibilityPipeline, nullptr);
+        if (m_shadePipeline)
+            vkDestroyPipeline(m_vulkan->device(), m_shadePipeline, nullptr);
         if (m_computeLayout)
             vkDestroyPipelineLayout(m_vulkan->device(), m_computeLayout, nullptr);
         if (m_descLayout)
             vkDestroyDescriptorSetLayout(m_vulkan->device(), m_descLayout, nullptr);
     }
-    m_computePipeline = VK_NULL_HANDLE;
+    m_visibilityPipeline = VK_NULL_HANDLE;
+    m_shadePipeline = VK_NULL_HANDLE;
     m_computeLayout = VK_NULL_HANDLE;
     m_descLayout = VK_NULL_HANDLE;
-    m_descriptorSet = VK_NULL_HANDLE;
+    m_descriptorSets = {};
     // Buffers go before the VMA allocator, which dies with m_vulkan.reset():
     // their destructors have to call vmaDestroyBuffer while it still exists.
-    m_frameConstantsData = nullptr;
-    m_frameConstants.reset();
+    m_frameConstantsData = {};
+    for (auto &constants : m_frameConstants) {
+        constants.reset();
+    }
     m_worldHeaders.reset();
     m_worldOccupancy.reset();
     m_worldPool.reset();
     m_worldTopGrid.reset();
     m_world.reset();
+    m_gMaterial.reset();
+    m_gNormal.reset();
+    m_gDistance.reset();
+    m_gDepth.reset();
     m_outputImage.reset();
     m_readback.reset();
     m_registry.reset();
@@ -156,6 +173,38 @@ Result<void> Application::initOutputImage() {
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, "Output Storage Image");
 }
 
+Result<void> Application::initGbuffers() {
+    m_gDepth = std::make_unique<Texture>();
+    m_gDistance = std::make_unique<Texture>();
+    m_gNormal = std::make_unique<Texture>();
+    m_gMaterial = std::make_unique<Texture>();
+    return createGbufferTextures();
+}
+
+Result<void> Application::createGbufferTextures() {
+    // The G-buffer follows the output image: same extent, storage + readback.
+    // Layout: depth and distance are R32F, normal packs n*0.5+0.5 into the RGB
+    // 10-bit fields with the dominant axis in the 2-bit alpha, material is the
+    // 16-bit voxel id.
+    const VkExtent2D extent = m_outputImage->extent();
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+
+    auto r = m_gDepth->create(m_vulkan->vmaAllocator(), extent.width, extent.height,
+                              VK_FORMAT_R32_SFLOAT, usage, "G-buffer depth");
+    if (!r)
+        return r;
+    r = m_gDistance->create(m_vulkan->vmaAllocator(), extent.width, extent.height,
+                            VK_FORMAT_R32_SFLOAT, usage, "G-buffer distance");
+    if (!r)
+        return r;
+    r = m_gNormal->create(m_vulkan->vmaAllocator(), extent.width, extent.height,
+                          VK_FORMAT_A2B10G10R10_UNORM_PACK32, usage, "G-buffer normal");
+    if (!r)
+        return r;
+    return m_gMaterial->create(m_vulkan->vmaAllocator(), extent.width, extent.height,
+                               VK_FORMAT_R16_UINT, usage, "G-buffer material");
+}
+
 Result<void> Application::initWorld() {
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(m_vulkan->physicalDevice(), &properties);
@@ -169,11 +218,29 @@ Result<void> Application::initWorld() {
         budget = properties.limits.maxStorageBufferRange;
     }
 
-    m_world = std::make_unique<ara::BrickMap>(ara::BrickMap::bricksForBudget(budget));
-    ara::generateTerrain(*m_world, {m_config.worldSeed, m_config.worldRadiusBricks});
+    // Effective radius: the half-open generator cannot exceed the 128-wide ring
+    // without aliasing, so anything larger is clamped and the effective value is
+    // what state.get reports.
+    if (m_config.worldRadiusBricks > ara::kMaxTerrainRadiusBricks) {
+        LOG_WARN("world radius %d exceeds %d bricks (the top grid ring); clamping",
+                 m_config.worldRadiusBricks, ara::kMaxTerrainRadiusBricks);
+        m_config.worldRadiusBricks = ara::kMaxTerrainRadiusBricks;
+    }
+    if (m_config.worldRadiusBricks < 0) {
+        LOG_WARN("world radius %d is negative; clamping to 0", m_config.worldRadiusBricks);
+        m_config.worldRadiusBricks = 0;
+    }
 
-    LOG_INFO("World: seed %u, radius %d bricks, %zu/%zu bricks resident", m_config.worldSeed,
-             m_config.worldRadiusBricks, m_world->allocatedCount(), m_world->capacity());
+    m_world = std::make_unique<ara::BrickMap>(ara::BrickMap::bricksForBudget(budget));
+    m_worldBounds =
+        ara::generateTerrain(*m_world, {m_config.worldSeed, m_config.worldRadiusBricks});
+
+    LOG_INFO("World: seed %u, radius %d bricks, %zu/%zu bricks resident, bounds [%d..%d]x[%d..%d]x"
+             "[%d..%d]",
+             m_config.worldSeed, m_config.worldRadiusBricks, m_world->allocatedCount(),
+             m_world->capacity(), m_worldBounds.minBrick.x, m_worldBounds.maxBrick.x,
+             m_worldBounds.minBrick.y, m_worldBounds.maxBrick.y, m_worldBounds.minBrick.z,
+             m_worldBounds.maxBrick.z);
     if (m_world->allocatedCount() == m_world->capacity()) {
         LOG_WARN("The brick pool is full: the requested radius did not fit the budget");
     }
@@ -195,18 +262,22 @@ Result<void> Application::initWorld() {
     if (!r)
         return r;
 
-    m_frameConstants = std::make_unique<Buffer>();
-    auto created = m_frameConstants->create(
-        m_vulkan->vmaAllocator(), sizeof(FrameConstants), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-        VMA_MEMORY_USAGE_AUTO,
-        VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
-        "frame constants");
-    if (!created)
-        return created;
-    m_frameConstantsData = static_cast<FrameConstants *>(m_frameConstants->map());
-    if (m_frameConstantsData == nullptr) {
-        LOG_ERROR("Could not map the frame constants buffer");
-        return std::unexpected(ErrorCode::VulkanInitFailed);
+    // One host-visible, persistently mapped UBO per frame in flight.
+    for (u32 slot = 0; slot < kFrameSlots; ++slot) {
+        m_frameConstants[slot] = std::make_unique<Buffer>();
+        auto created = m_frameConstants[slot]->create(
+            m_vulkan->vmaAllocator(), sizeof(FrameConstants), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            VMA_MEMORY_USAGE_AUTO,
+            VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                VMA_ALLOCATION_CREATE_MAPPED_BIT,
+            "frame constants");
+        if (!created)
+            return created;
+        m_frameConstantsData[slot] = static_cast<FrameConstants *>(m_frameConstants[slot]->map());
+        if (m_frameConstantsData[slot] == nullptr) {
+            LOG_ERROR("Could not map the frame constants buffer (slot %u)", slot);
+            return std::unexpected(ErrorCode::VulkanInitFailed);
+        }
     }
     return {};
 }
@@ -261,11 +332,20 @@ Result<void> Application::initPipeline() {
 
     // Load pre-compiled SPIR-V (built by slangc at CMake time; path baked in
     // at configure time so the app runs from any working directory)
-    const std::filesystem::path shaderPath =
-        std::filesystem::path(ARA_SHADER_DIR) / "terrain_probe.spv";
-    std::vector<u32> spv = SlangCompiler::loadSpirvFromFile(shaderPath.string());
-    if (spv.empty()) {
-        LOG_ERROR("Failed to load terrain_probe.spv");
+    const auto loadShader = [](const char *name, std::vector<u32> &out) {
+        const std::filesystem::path path = std::filesystem::path(ARA_SHADER_DIR) / name;
+        out = SlangCompiler::loadSpirvFromFile(path.string());
+        return !out.empty();
+    };
+
+    std::vector<u32> visibilitySpv;
+    if (!loadShader("visibility.spv", visibilitySpv)) {
+        LOG_ERROR("Failed to load visibility.spv");
+        return std::unexpected(ErrorCode::ShaderNotFound);
+    }
+    std::vector<u32> shadeSpv;
+    if (!loadShader("shade.spv", shadeSpv)) {
+        LOG_ERROR("Failed to load shade.spv");
         return std::unexpected(ErrorCode::ShaderNotFound);
     }
 
@@ -289,16 +369,24 @@ Result<void> Application::initPipeline() {
     layoutInfo.pPushConstantRanges = &pushRange;
     VK_CHECK(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &m_computeLayout));
 
-    // Create compute pipeline
-    auto pipeResult = m_slang->createComputePipeline(device, spv, m_computeLayout);
-    if (!pipeResult)
-        return std::unexpected(pipeResult.error());
-    m_computePipeline = *pipeResult;
+    // Two compute pipelines share the layout: visibility fills the G-buffer,
+    // shade turns it into the output image.
+    auto visibilityResult = m_slang->createComputePipeline(device, visibilitySpv, m_computeLayout);
+    if (!visibilityResult)
+        return std::unexpected(visibilityResult.error());
+    m_visibilityPipeline = *visibilityResult;
 
-    // Allocate + write descriptor set (output image, frame constants, world)
-    m_descriptorSet = m_descriptors->allocateSet(m_descLayout, computeBindings());
+    auto shadeResult = m_slang->createComputePipeline(device, shadeSpv, m_computeLayout);
+    if (!shadeResult)
+        return std::unexpected(shadeResult.error());
+    m_shadePipeline = *shadeResult;
 
-    LOG_INFO("Compute pipeline initialized");
+    // One descriptor set per frame slot, each pointing at its own UBO.
+    for (u32 slot = 0; slot < kFrameSlots; ++slot) {
+        m_descriptorSets[slot] = m_descriptors->allocateSet(m_descLayout, computeBindings(slot));
+    }
+
+    LOG_INFO("Visibility + shade compute pipelines initialized");
     return {};
 }
 
@@ -391,9 +479,10 @@ Result<void> Application::runWindowed() {
         }
     }
 
-    LOG_INFO("Ran %llu frames in %.2fs (avg %.2f ms/frame)",
-             static_cast<unsigned long long>(m_frameCount), m_time,
-             m_time * 1000.0 / static_cast<f64>(std::max<u64>(m_frameCount, 1)));
+    const f64 wallSeconds = wallTimeSeconds();
+    LOG_INFO("Ran %llu frames in %.2fs simulated, %.2fs wall (avg %.3f ms/frame)",
+             static_cast<unsigned long long>(m_frameCount), m_time, wallSeconds,
+             wallSeconds * 1000.0 / static_cast<f64>(std::max<u64>(m_frameCount, 1)));
 
     // --capture without --capture-frame: the frame the loop stopped on.
     if (!m_config.capturePath.empty() && !m_captureDone) {
@@ -443,9 +532,10 @@ Result<void> Application::runHeadless() {
         }
     }
 
-    LOG_INFO("Ran %llu frames in %.2fs of simulated time (avg %.2f ms/frame)",
-             static_cast<unsigned long long>(m_frameCount), m_time,
-             m_time * 1000.0 / static_cast<f64>(std::max<u64>(m_frameCount, 1)));
+    const f64 wallSeconds = wallTimeSeconds();
+    LOG_INFO("Ran %llu frames in %.2fs simulated, %.2fs wall (avg %.3f ms/frame)",
+             static_cast<unsigned long long>(m_frameCount), m_time, wallSeconds,
+             wallSeconds * 1000.0 / static_cast<f64>(std::max<u64>(m_frameCount, 1)));
 
     // A quit signal can end the run before the frame that was asked for; the
     // capture then takes the frame the loop stopped on, as the windowed loop does.
@@ -487,7 +577,7 @@ Result<void> Application::stepOffscreenFrame() {
 
 Result<void> Application::rebuildOutputImage() {
     // Called between acquire and record: the device must be idle so the old
-    // image and its descriptor set can be released safely.
+    // images and their descriptor sets can be released safely.
     vkDeviceWaitIdle(m_vulkan->device());
 
     m_outputImage.reset();
@@ -495,8 +585,19 @@ Result<void> Application::rebuildOutputImage() {
     if (!result)
         return result;
 
+    // The G-buffer follows the same extent as the output image.
+    m_gDepth.reset();
+    m_gDistance.reset();
+    m_gNormal.reset();
+    m_gMaterial.reset();
+    result = initGbuffers();
+    if (!result)
+        return result;
+
     m_descriptors->resetPool();
-    m_descriptorSet = m_descriptors->allocateSet(m_descLayout, computeBindings());
+    for (u32 slot = 0; slot < kFrameSlots; ++slot) {
+        m_descriptorSets[slot] = m_descriptors->allocateSet(m_descLayout, computeBindings(slot));
+    }
     return {};
 }
 
@@ -508,18 +609,24 @@ void Application::recordCompute(VkCommandBuffer cmd) {
     // Dispatch by the OUTPUT image: in a headless run there is no swapchain to
     // take a size from, and a windowed run keeps the two extents in sync.
     const VkExtent2D extent = m_outputImage->extent();
+    const u32 groupsX = (extent.width + 15) / 16;
+    const u32 groupsY = (extent.height + 15) / 16;
 
-    // ── 1. Transition output: UNDEFINED → GENERAL (for compute write) ─
+    // ── 1. Transition output + G-buffer: UNDEFINED → GENERAL (compute write).
+    // The G-buffers are rewritten from scratch every frame, so discarding the
+    // previous contents is exactly right.
     transitionLayout(cmd, m_outputImage->image(), VK_IMAGE_LAYOUT_UNDEFINED,
                      VK_IMAGE_LAYOUT_GENERAL);
+    transitionLayout(cmd, m_gDepth->image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    transitionLayout(cmd, m_gDistance->image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    transitionLayout(cmd, m_gNormal->image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    transitionLayout(cmd, m_gMaterial->image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
 
-    // ── 2. Dispatch compute shader ──────────────────────────────────
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_computePipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_computeLayout, 0, 1,
-                            &m_descriptorSet, 0, nullptr);
+    const u32 slot = m_vulkan->currentFrame() % kFrameSlots;
+    const VkDescriptorSet set = m_descriptorSets[slot];
 
-    // Animated clear color (the terrain probe keeps it for the sky-less debug
-    // shaders; the probe itself paints a fixed sky so a capture is time-independent)
+    // Animated clear colour (the shade pass paints its own sky; the constant is
+    // kept for the debug clear shader and the pipeline contract).
     float t = static_cast<float>(m_time);
     float clearColor[4] = {
         0.5f + 0.5f * std::sin(t * 0.7f),
@@ -527,26 +634,57 @@ void Application::recordCompute(VkCommandBuffer cmd) {
         0.6f + 0.4f * std::sin(t * 0.9f + 2.0f),
         1.0f,
     };
-    writeFrameConstants(clearColor);
-    vkCmdPushConstants(cmd, m_computeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(clearColor),
-                       clearColor);
+    writeFrameConstants(slot, clearColor);
 
-    u32 groupsX = (extent.width + 15) / 16;
-    u32 groupsY = (extent.height + 15) / 16;
-    vkCmdDispatch(cmd, groupsX, groupsY, 1);
+    const auto bindAndDispatch = [&](VkPipeline pipeline) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_computeLayout, 0, 1, &set, 0,
+                                nullptr);
+        vkCmdPushConstants(cmd, m_computeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(clearColor),
+                           clearColor);
+        vkCmdDispatch(cmd, groupsX, groupsY, 1);
+    };
 
-    // ── 3. Barrier: ensure compute writes are visible to a transfer ──
-    VkImageMemoryBarrier barrierOut{};
-    barrierOut.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    barrierOut.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    barrierOut.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    barrierOut.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    barrierOut.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    barrierOut.image = m_outputImage->image();
-    barrierOut.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    // ── 2. Visibility pass: one ray per pixel into the G-buffer ──────────
+    bindAndDispatch(m_visibilityPipeline);
 
+    // ── 3. Barrier: G-buffer writes visible to the shade pass ───────────
+    VkImageMemoryBarrier gbufferBarriers[4]{};
+    const VkImage gbufferImages[4] = {m_gDepth->image(), m_gDistance->image(), m_gNormal->image(),
+                                      m_gMaterial->image()};
+    for (u32 i = 0; i < 4; ++i) {
+        VkImageMemoryBarrier &barrier = gbufferBarriers[i];
+        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barrier.image = gbufferImages[i];
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 4,
+                         gbufferBarriers);
+
+    // ── 4. Shade pass: G-buffer → output image (linear RGBA16F) ─────────
+    bindAndDispatch(m_shadePipeline);
+
+    // ── 5. Barrier: output + G-buffer visible to a transfer read ────────
+    VkImageMemoryBarrier readbackBarriers[5]{};
+    readbackBarriers[0].image = m_outputImage->image();
+    for (u32 i = 0; i < 4; ++i) {
+        readbackBarriers[i + 1].image = gbufferImages[i];
+    }
+    for (VkImageMemoryBarrier &barrier : readbackBarriers) {
+        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         0, 0, nullptr, 0, nullptr, 1, &barrierOut);
+                         0, 0, nullptr, 0, nullptr, 5, readbackBarriers);
 }
 
 void Application::recordFrame(VkCommandBuffer cmd, u32 swapchainImageIndex) {
@@ -635,19 +773,108 @@ std::size_t Application::worldBricksAllocated() const {
 
 std::size_t Application::worldBrickCapacity() const { return m_world ? m_world->capacity() : 0; }
 
-ComputeBindings Application::computeBindings() const {
+ara::RaycastHit Application::raycast(const Vec3 &origin, const Vec3 &direction,
+                                     f32 maxDistance) const {
+    if (!m_world) {
+        return {};
+    }
+    return ara::raycastWorld(*m_world, m_worldBounds, origin, direction, maxDistance);
+}
+
+Result<GBufferSample> Application::sampleGbuffer(u32 x, u32 y) {
+    if (!m_gDepth || !m_gDistance || !m_gNormal || !m_gMaterial) {
+        return std::unexpected(ErrorCode::InvalidArgument);
+    }
+    const VkExtent2D extent = m_gDepth->extent();
+    if (x >= extent.width || y >= extent.height) {
+        return std::unexpected(ErrorCode::InvalidArgument);
+    }
+    if (m_frameCount == 0) {
+        return std::unexpected(ErrorCode::InvalidArgument);
+    }
+
+    auto waited = m_vulkan->waitForFrameCompletion();
+    if (!waited) {
+        return std::unexpected(waited.error());
+    }
+    if (!m_readback) {
+        m_readback = std::make_unique<ImageReadback>();
+        auto initialized = m_readback->init(*m_vulkan);
+        if (!initialized) {
+            return std::unexpected(initialized.error());
+        }
+    }
+
+    const std::size_t texel = static_cast<std::size_t>(y) * extent.width + x;
+
+    auto depthBytes = m_readback->read(m_gDepth->image(), extent, sizeof(f32));
+    if (!depthBytes) {
+        return std::unexpected(depthBytes.error());
+    }
+    auto distanceBytes = m_readback->read(m_gDistance->image(), extent, sizeof(f32));
+    if (!distanceBytes) {
+        return std::unexpected(distanceBytes.error());
+    }
+    auto normalBytes = m_readback->read(m_gNormal->image(), extent, sizeof(u32));
+    if (!normalBytes) {
+        return std::unexpected(normalBytes.error());
+    }
+    auto materialBytes = m_readback->read(m_gMaterial->image(), extent, sizeof(u16));
+    if (!materialBytes) {
+        return std::unexpected(materialBytes.error());
+    }
+
+    GBufferSample sample;
+    u32 depthBits = 0;
+    u32 distanceBits = 0;
+    u32 packedNormal = 0;
+    u16 material = 0;
+    std::memcpy(&depthBits, depthBytes->data() + texel * sizeof(f32), sizeof(f32));
+    std::memcpy(&distanceBits, distanceBytes->data() + texel * sizeof(f32), sizeof(f32));
+    std::memcpy(&packedNormal, normalBytes->data() + texel * sizeof(u32), sizeof(u32));
+    std::memcpy(&material, materialBytes->data() + texel * sizeof(u16), sizeof(u16));
+
+    sample.depth = std::bit_cast<f32>(depthBits);
+    sample.distance = std::bit_cast<f32>(distanceBits);
+    sample.material = material;
+    sample.hit = sample.distance >= 0.0f;
+
+    const f32 r = static_cast<f32>(packedNormal & 0x3FFu) / 1023.0f * 2.0f - 1.0f;
+    const f32 g = static_cast<f32>((packedNormal >> 10) & 0x3FFu) / 1023.0f * 2.0f - 1.0f;
+    const f32 b = static_cast<f32>((packedNormal >> 20) & 0x3FFu) / 1023.0f * 2.0f - 1.0f;
+    const u32 axis = (packedNormal >> 30) & 0x3u;
+    sample.normal = Vec3{r, g, b};
+
+    if (sample.hit) {
+        if (axis == 0) {
+            sample.face = static_cast<u8>(r > 0.0f ? 0 : 1);
+        } else if (axis == 1) {
+            sample.face = static_cast<u8>(g > 0.0f ? 2 : 3);
+        } else {
+            sample.face = static_cast<u8>(b > 0.0f ? 4 : 5);
+        }
+    }
+    return sample;
+}
+
+ComputeBindings Application::computeBindings(u32 slot) const {
     ComputeBindings bindings;
     bindings.outputImage = m_outputImage->imageView();
-    bindings.frameConstants = m_frameConstants->buffer();
+    bindings.frameConstants = m_frameConstants[slot]->buffer();
     bindings.topGrid = m_worldTopGrid->buffer();
     bindings.pool = m_worldPool->buffer();
     bindings.occupancy = m_worldOccupancy->buffer();
     bindings.headers = m_worldHeaders->buffer();
+    bindings.gDepth = m_gDepth->imageView();
+    bindings.gDistance = m_gDistance->imageView();
+    bindings.gNormal = m_gNormal->imageView();
+    bindings.gMaterial = m_gMaterial->imageView();
     return bindings;
 }
 
-void Application::writeFrameConstants(const float clearColor[4]) {
-    if (m_frameConstantsData == nullptr) {
+void Application::writeFrameConstants(u32 slot, const float clearColor[4]) {
+    FrameConstants *constants = m_frameConstantsData[slot];
+    if (constants == nullptr) {
         return;
     }
 
@@ -655,15 +882,17 @@ void Application::writeFrameConstants(const float clearColor[4]) {
     const f32 aspect =
         extent.height > 0 ? static_cast<f32>(extent.width) / static_cast<f32>(extent.height) : 1.0f;
 
-    FrameConstants constants{};
-    constants.view = m_camera.view();
-    constants.proj = m_camera.proj(aspect);
-    constants.invViewProj = glm::inverse(constants.proj * constants.view);
-    constants.cameraPos = Vec4{m_camera.position, static_cast<f32>(m_time)};
-    constants.clearColor = Vec4{clearColor[0], clearColor[1], clearColor[2], clearColor[3]};
+    FrameConstants values{};
+    values.view = m_camera.view();
+    values.proj = m_camera.proj(aspect);
+    values.invViewProj = glm::inverse(values.proj * values.view);
+    values.cameraPos = Vec4{m_camera.position, static_cast<f32>(m_time)};
+    values.clearColor = Vec4{clearColor[0], clearColor[1], clearColor[2], clearColor[3]};
+    values.worldMinBrick = IVec4{m_worldBounds.minBrick, 0};
+    values.worldMaxBrick = IVec4{m_worldBounds.maxBrick, 0};
 
-    std::memcpy(m_frameConstantsData, &constants, sizeof constants);
-    m_frameConstants->flush(0, sizeof constants);
+    std::memcpy(constants, &values, sizeof values);
+    m_frameConstants[slot]->flush(0, sizeof values);
 }
 
 f64 Application::wallTimeSeconds() const {

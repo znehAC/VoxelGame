@@ -2,15 +2,19 @@
 
 #include "app/Cli.h"
 
+#include "core/Log.h"
+#include "world/Terrain.h"
+
 #include <string_view>
 
 namespace {
 
 constexpr u64 kMaxFrames = 10'000'000;
 constexpr u64 kMaxDimension = 16384;
-// A radius wider than this generates more bricks than the pool can hold, and the
-// x/z extent would already wrap the 128-wide top grid many times over.
-constexpr u64 kMaxWorldRadius = 256;
+// The half-open generator covers [-R, R); the top grid ring is 128 bricks wide,
+// so R = 64 is exactly one ring and anything larger would alias onto itself.
+// Larger inputs are accepted and clamped with a warning, not rejected.
+constexpr u64 kMaxWorldRadius = static_cast<u64>(ara::kMaxTerrainRadiusBricks);
 
 bool parseUnsigned(std::string_view text, u64 &out) {
     if (text.empty() || text.size() > 10) {
@@ -130,8 +134,14 @@ CliParseResult parseCli(int argc, char **argv) {
                 return fail("--world-radius needs a value");
             }
             u64 value = 0;
-            if (!parseUnsigned(argv[++i], value) || value > kMaxWorldRadius) {
-                return fail("--world-radius expects a brick radius from 0 to 256");
+            if (!parseUnsigned(argv[++i], value) || value > 0xFFFFFFFFull) {
+                return fail("--world-radius expects an unsigned 32-bit value");
+            }
+            if (value > kMaxWorldRadius) {
+                LOG_WARN("--world-radius %llu exceeds the maximum %llu; clamping",
+                         static_cast<unsigned long long>(value),
+                         static_cast<unsigned long long>(kMaxWorldRadius));
+                value = kMaxWorldRadius;
             }
             opt.worldRadiusBricks = static_cast<i32>(value);
             continue;
@@ -206,13 +216,14 @@ void printUsage(std::FILE *out) {
                "  --capture PATH.png     write the captured frame as a PNG\n"
                "  --capture-frame N      frame to capture, 0-based (default: the last one)\n"
                "  --seed N               world generation seed (default: 1)\n"
-               "  --world-radius N       terrain radius in bricks around the origin (default: 64)\n"
+               "  --world-radius N       terrain radius in bricks, half-open [0,64] (default: 64)\n"
                "  --no-validation        disable the Vulkan validation layer\n"
                "  --log-file PATH        mirror the log into PATH (same as ARA_LOG_FILE)\n"
                "  -h, --help             show this help and exit\n"
                "\n"
-               "MCP tools: state.get, camera.set, run.frames, capture, quit. JSON-RPC 2.0,\n"
-               "one message per line on stdin/stdout; the log stays on stderr.\n"
+               "MCP tools: state.get, camera.set, raycast, gbuffer.sample, run.frames,\n"
+               "           capture, quit. JSON-RPC 2.0, one message per line on\n"
+               "           stdin/stdout; the log stays on stderr.\n"
                "\n"
                "Exit codes: 0 success, 1 runtime failure, 2 usage error.\n",
                out);

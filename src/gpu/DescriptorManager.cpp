@@ -15,7 +15,7 @@ void DescriptorManager::init(VkDevice device) {
 
     VkDescriptorPoolSize poolSizes[3]{};
     poolSizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    poolSizes[0].descriptorCount = kMaxSets;
+    poolSizes[0].descriptorCount = kMaxSets * ComputeBindings::kImageCount;
     poolSizes[1].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     poolSizes[1].descriptorCount = kMaxSets;
     poolSizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -46,11 +46,13 @@ void DescriptorManager::resetPool() {
 }
 
 VkDescriptorSetLayout DescriptorManager::createComputeLayout() {
-    // 0: output storage image, 1: frame constants UBO, 2..5: world SSBOs.
+    // 0: output image, 1: frame constants UBO, 2..5: world SSBOs, 6..9: G-buffer.
     constexpr VkDescriptorType kTypes[ComputeBindings::kCount] = {
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
     };
 
     VkDescriptorSetLayoutBinding bindings[ComputeBindings::kCount]{};
@@ -82,29 +84,40 @@ VkDescriptorSet DescriptorManager::allocateSet(VkDescriptorSetLayout layout,
     VkDescriptorSet set = VK_NULL_HANDLE;
     VK_CHECK(vkAllocateDescriptorSets(m_device, &allocInfo, &set));
 
-    VkDescriptorImageInfo imageInfo{};
-    imageInfo.imageView = bindings.outputImage;
-    imageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    // Images: binding 0 (output) then 6..9 (G-buffer).
+    const VkImageView images[ComputeBindings::kImageCount] = {bindings.outputImage, bindings.gDepth,
+                                                              bindings.gDistance, bindings.gNormal,
+                                                              bindings.gMaterial};
+    constexpr u32 kImageBindings[ComputeBindings::kImageCount] = {0, 6, 7, 8, 9};
 
-    constexpr u32 kBufferCount = ComputeBindings::kCount - 1;
-    const VkBuffer buffers[kBufferCount] = {bindings.frameConstants, bindings.topGrid,
-                                            bindings.pool, bindings.occupancy, bindings.headers};
-    VkDescriptorBufferInfo bufferInfos[kBufferCount]{};
+    // Buffers: binding 1 (uniform) then 2..5 (world).
+    const VkBuffer buffers[ComputeBindings::kBufferCount] = {bindings.frameConstants,
+                                                             bindings.topGrid, bindings.pool,
+                                                             bindings.occupancy, bindings.headers};
+
+    VkDescriptorImageInfo imageInfos[ComputeBindings::kImageCount]{};
+    VkDescriptorBufferInfo bufferInfos[ComputeBindings::kBufferCount]{};
     VkWriteDescriptorSet writes[ComputeBindings::kCount]{};
 
-    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[0].dstSet = set;
-    writes[0].dstBinding = 0;
-    writes[0].descriptorCount = 1;
-    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    writes[0].pImageInfo = &imageInfo;
+    for (u32 i = 0; i < ComputeBindings::kImageCount; ++i) {
+        imageInfos[i].imageView = images[i];
+        imageInfos[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 
-    for (u32 i = 0; i < kBufferCount; ++i) {
+        VkWriteDescriptorSet &write = writes[i];
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = set;
+        write.dstBinding = kImageBindings[i];
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        write.pImageInfo = &imageInfos[i];
+    }
+
+    for (u32 i = 0; i < ComputeBindings::kBufferCount; ++i) {
         bufferInfos[i].buffer = buffers[i];
         bufferInfos[i].offset = 0;
         bufferInfos[i].range = VK_WHOLE_SIZE;
 
-        VkWriteDescriptorSet &write = writes[i + 1];
+        VkWriteDescriptorSet &write = writes[ComputeBindings::kImageCount + i];
         write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         write.dstSet = set;
         write.dstBinding = i + 1;

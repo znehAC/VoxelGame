@@ -135,7 +135,8 @@ target_link_libraries(ara-app PRIVATE
 
 # ── Pre-compile Slang shaders to SPIR-V ───────────────────────────────
 add_slang_shader(clear_image "assets/shaders/clear_image.slang" "main")
-add_slang_shader(terrain_probe "assets/shaders/terrain_probe.slang" "main")
+add_slang_shader(visibility "assets/shaders/visibility.slang" "main")
+add_slang_shader(shade "assets/shaders/shade.slang" "main")
 
 # ── Executable ─────────────────────────────────────────────────────────
 add_executable(ara
@@ -146,6 +147,7 @@ target_link_libraries(ara PRIVATE
     ara-flags
 )
 # Ensure SPIR-V is built before the executable runs
-add_dependencies(ara clear_image_spv_target terrain_probe_spv_target)
+add_dependencies(ara clear_image_spv_target visibility_spv_target shade_spv_target)
 add_custom_target(clear_image_spv_target DEPENDS ${clear_image_SPV})
-add_custom_target(terrain_probe_spv_target DEPENDS ${terrain_probe_SPV})
+add_custom_target(visibility_spv_target DEPENDS ${visibility_SPV})
+add_custom_target(shade_spv_target DEPENDS ${shade_SPV})

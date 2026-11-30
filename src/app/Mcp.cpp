@@ -128,6 +128,27 @@ Value cameraJson(const ara::Camera &camera) {
     return object;
 }
 
+// Reads a 3-element array of finite numbers into `out` (after the f32 cast, so a
+// double that overflows f32 is rejected too). Returns false on a bad shape.
+bool readVec3(const Value &value, Vec3 &out) {
+    if (!value.isArray() || value.array.size() != 3) {
+        return false;
+    }
+    f32 components[3] = {0.0f, 0.0f, 0.0f};
+    for (std::size_t i = 0; i < 3; ++i) {
+        f64 raw = 0.0;
+        if (!value.array[i].asDouble(raw) || !std::isfinite(raw)) {
+            return false;
+        }
+        components[i] = static_cast<f32>(raw);
+        if (!std::isfinite(components[i])) {
+            return false; // finite as f64 but out of f32 range
+        }
+    }
+    out = Vec3{components[0], components[1], components[2]};
+    return true;
+}
+
 Value toolsList() {
     Value tools = Value::makeArray();
 
@@ -161,6 +182,51 @@ Value toolsList() {
                    "Place the camera immediately (metres, degrees). Deterministic: this is how "
                    "an agent frames a golden capture.",
                    std::move(cameraSetProperties), requiredList({"pos", "yaw", "pitch"})));
+
+    const auto makeVec3Property = [] {
+        Value property = Value::makeObject();
+        property.object.emplace_back("type", Value::makeString("array"));
+        Value item = Value::makeObject();
+        item.object.emplace_back("type", Value::makeString("number"));
+        property.object.emplace_back("items", std::move(item));
+        property.object.emplace_back("minItems", makeNumber(static_cast<i64>(3)));
+        property.object.emplace_back("maxItems", makeNumber(static_cast<i64>(3)));
+        return property;
+    };
+    Value vec3Property = makeVec3Property();
+
+    Value raycastProperties = Value::makeObject();
+    raycastProperties.object.emplace_back("origin", vec3Property);
+    Value dirProperty = vec3Property;
+    dirProperty.object.emplace_back("description",
+                                    Value::makeString("direction; any non-zero length, normalised "
+                                                      "internally"));
+    raycastProperties.object.emplace_back("dir", std::move(dirProperty));
+    Value maxDistanceProperty = Value::makeObject();
+    maxDistanceProperty.object.emplace_back("type", Value::makeString("number"));
+    maxDistanceProperty.object.emplace_back(
+        "description", Value::makeString("metres; defaults to 1000 (the camera far plane)"));
+    raycastProperties.object.emplace_back("max_distance", std::move(maxDistanceProperty));
+    tools.array.push_back(toolSchema(
+        "raycast",
+        "CPU voxel raycast over the resident world: the oracle the GPU visibility pass is "
+        "checked against.",
+        std::move(raycastProperties), requiredList({"origin", "dir"})));
+
+    Value gbufferProperties = Value::makeObject();
+    Value xProperty = Value::makeObject();
+    xProperty.object.emplace_back("type", Value::makeString("integer"));
+    xProperty.object.emplace_back("minimum", makeNumber(static_cast<i64>(0)));
+    gbufferProperties.object.emplace_back("x", std::move(xProperty));
+    Value yProperty = Value::makeObject();
+    yProperty.object.emplace_back("type", Value::makeString("integer"));
+    yProperty.object.emplace_back("minimum", makeNumber(static_cast<i64>(0)));
+    gbufferProperties.object.emplace_back("y", std::move(yProperty));
+    tools.array.push_back(toolSchema(
+        "gbuffer.sample",
+        "Reads one texel of the last frame's G-buffer (hit, distance, depth, material, face, "
+        "normal). This is the only tool that reads the frame back outside capture.",
+        std::move(gbufferProperties), requiredList({"x", "y"})));
 
     Value runProperties = Value::makeObject();
     Value nProperty = Value::makeObject();
@@ -209,6 +275,8 @@ class Session {
     std::string callTool(const Value &id, const Value *params);
     std::string toolStateGet(const Value &id);
     std::string toolCameraSet(const Value &id, const Value &arguments);
+    std::string toolRaycast(const Value &id, const Value &arguments);
+    std::string toolGbufferSample(const Value &id, const Value &arguments);
     std::string toolRunFrames(const Value &id, const Value &arguments);
     std::string toolCapture(const Value &id, const Value &arguments);
     std::string toolQuit(const Value &id);
@@ -313,6 +381,12 @@ std::string Session::callTool(const Value &id, const Value *params) {
     if (name->text == "camera.set") {
         return toolCameraSet(id, args);
     }
+    if (name->text == "raycast") {
+        return toolRaycast(id, args);
+    }
+    if (name->text == "gbuffer.sample") {
+        return toolGbufferSample(id, args);
+    }
     if (name->text == "run.frames") {
         return toolRunFrames(id, args);
     }
@@ -342,6 +416,21 @@ std::string Session::toolStateGet(const Value &id) {
     world.object.emplace_back("seed", makeNumber(static_cast<u64>(m_app.worldSeed())));
     world.object.emplace_back("radius_bricks",
                               makeNumber(static_cast<i64>(m_app.worldRadiusBricks())));
+    const ara::TerrainBounds &bounds = m_app.worldBounds();
+    Value boundsObject = Value::makeObject();
+    Value minBrick = Value::makeArray();
+    Value maxBrick = Value::makeArray();
+    const IVec3 minValues = bounds.minBrick;
+    const IVec3 maxValues = bounds.maxBrick;
+    minBrick.array.push_back(makeNumber(static_cast<i64>(minValues.x)));
+    minBrick.array.push_back(makeNumber(static_cast<i64>(minValues.y)));
+    minBrick.array.push_back(makeNumber(static_cast<i64>(minValues.z)));
+    maxBrick.array.push_back(makeNumber(static_cast<i64>(maxValues.x)));
+    maxBrick.array.push_back(makeNumber(static_cast<i64>(maxValues.y)));
+    maxBrick.array.push_back(makeNumber(static_cast<i64>(maxValues.z)));
+    boundsObject.object.emplace_back("min", std::move(minBrick));
+    boundsObject.object.emplace_back("max", std::move(maxBrick));
+    world.object.emplace_back("bounds", std::move(boundsObject));
 
     Value state = Value::makeObject();
     state.object.emplace_back("frame", makeNumber(frames));
@@ -362,34 +451,118 @@ std::string Session::toolStateGet(const Value &id) {
 
 std::string Session::toolCameraSet(const Value &id, const Value &arguments) {
     const Value *positionValue = arguments.find("pos");
-    if (positionValue == nullptr || !positionValue->isArray() || positionValue->array.size() != 3) {
-        return errorResponse(&id, -32602, "camera.set needs pos as [x, y, z]");
+    Vec3 position{0.0f};
+    if (positionValue == nullptr || !readVec3(*positionValue, position)) {
+        return errorResponse(&id, -32602, "camera.set needs pos as three finite f32 numbers");
     }
 
-    f64 components[3] = {0.0, 0.0, 0.0};
-    for (std::size_t i = 0; i < 3; ++i) {
-        if (!positionValue->array[i].asDouble(components[i]) || !std::isfinite(components[i])) {
-            return errorResponse(&id, -32602, "camera.set pos must be three finite numbers");
-        }
-    }
-
+    // Validate the f32 values, not just the f64 ones: a double like 1e308 is
+    // finite but becomes inf when cast, which would poison the matrices and turn
+    // the frame into a single flat colour with a success response.
     const Value *yawValue = arguments.find("yaw");
-    f64 yaw = 0.0;
-    if (yawValue == nullptr || !yawValue->asDouble(yaw) || !std::isfinite(yaw)) {
+    f64 yawRaw = 0.0;
+    if (yawValue == nullptr || !yawValue->asDouble(yawRaw) || !std::isfinite(yawRaw)) {
         return errorResponse(&id, -32602, "camera.set needs a finite yaw in degrees");
+    }
+    const f32 yaw = static_cast<f32>(yawRaw);
+    if (!std::isfinite(yaw)) {
+        return errorResponse(&id, -32602, "camera.set yaw is out of f32 range");
     }
 
     const Value *pitchValue = arguments.find("pitch");
-    f64 pitch = 0.0;
-    if (pitchValue == nullptr || !pitchValue->asDouble(pitch) || !std::isfinite(pitch)) {
+    f64 pitchRaw = 0.0;
+    if (pitchValue == nullptr || !pitchValue->asDouble(pitchRaw) || !std::isfinite(pitchRaw)) {
         return errorResponse(&id, -32602, "camera.set needs a finite pitch in degrees");
     }
+    const f32 pitch = static_cast<f32>(pitchRaw);
+    if (!std::isfinite(pitch)) {
+        return errorResponse(&id, -32602, "camera.set pitch is out of f32 range");
+    }
 
-    m_app.setCamera(Vec3{static_cast<f32>(components[0]), static_cast<f32>(components[1]),
-                         static_cast<f32>(components[2])},
-                    static_cast<f32>(yaw), static_cast<f32>(pitch));
+    // State is untouched until every argument passed, so a rejected call leaves
+    // the camera exactly where it was.
+    m_app.setCamera(position, yaw, pitch);
 
     return successResponse(id, toolResult(false, ara::json::dump(cameraJson(m_app.camera()))));
+}
+
+std::string Session::toolRaycast(const Value &id, const Value &arguments) {
+    const Value *originValue = arguments.find("origin");
+    const Value *dirValue = arguments.find("dir");
+    Vec3 origin{0.0f};
+    Vec3 direction{0.0f};
+    if (originValue == nullptr || !readVec3(*originValue, origin)) {
+        return errorResponse(&id, -32602, "raycast needs origin as three finite numbers");
+    }
+    if (dirValue == nullptr || !readVec3(*dirValue, direction)) {
+        return errorResponse(&id, -32602, "raycast needs dir as three finite numbers");
+    }
+    if (!(glm::length(direction) > 1e-6f)) {
+        return errorResponse(&id, -32602, "raycast dir must be non-zero");
+    }
+
+    f32 maxDistance = 1000.0f; // the camera far plane
+    if (const Value *maxValue = arguments.find("max_distance"); maxValue != nullptr) {
+        f64 raw = 0.0;
+        if (!maxValue->asDouble(raw) || !std::isfinite(raw)) {
+            return errorResponse(&id, -32602, "raycast max_distance must be a finite number");
+        }
+        maxDistance = static_cast<f32>(raw);
+        if (!std::isfinite(maxDistance) || !(maxDistance > 0.0f)) {
+            return errorResponse(&id, -32602, "raycast max_distance must be positive");
+        }
+    }
+
+    const ara::RaycastHit hit = m_app.raycast(origin, direction, maxDistance);
+
+    Value result = Value::makeObject();
+    result.object.emplace_back("hit", Value::makeBool(hit.hit));
+    result.object.emplace_back("t", Value::makeNumber(formatDouble(hit.t, 6)));
+    Value voxel = Value::makeArray();
+    voxel.array.push_back(makeNumber(static_cast<i64>(hit.voxel.x)));
+    voxel.array.push_back(makeNumber(static_cast<i64>(hit.voxel.y)));
+    voxel.array.push_back(makeNumber(static_cast<i64>(hit.voxel.z)));
+    result.object.emplace_back("voxel", std::move(voxel));
+    result.object.emplace_back("face", makeNumber(static_cast<i64>(hit.face)));
+    result.object.emplace_back("material", makeNumber(static_cast<i64>(hit.material)));
+    return successResponse(id, toolResult(false, ara::json::dump(result)));
+}
+
+std::string Session::toolGbufferSample(const Value &id, const Value &arguments) {
+    const Value *xValue = arguments.find("x");
+    const Value *yValue = arguments.find("y");
+    i64 x = 0;
+    i64 y = 0;
+    if (xValue == nullptr || !xValue->asInt(x) || x < 0) {
+        return errorResponse(&id, -32602, "gbuffer.sample needs a non-negative integer x");
+    }
+    if (yValue == nullptr || !yValue->asInt(y) || y < 0) {
+        return errorResponse(&id, -32602, "gbuffer.sample needs a non-negative integer y");
+    }
+    if (m_app.frameCount() == 0) {
+        return successResponse(
+            id, toolResult(true, errorPayload("no frame rendered yet; call run.frames first")));
+    }
+
+    auto sampled = m_app.sampleGbuffer(static_cast<u32>(x), static_cast<u32>(y));
+    if (!sampled) {
+        return errorResponse(&id, -32602, "gbuffer.sample is outside the frame extent");
+    }
+    const GBufferSample &sample = *sampled;
+
+    Value normal = Value::makeArray();
+    normal.array.push_back(Value::makeNumber(formatDouble(sample.normal.x, 4)));
+    normal.array.push_back(Value::makeNumber(formatDouble(sample.normal.y, 4)));
+    normal.array.push_back(Value::makeNumber(formatDouble(sample.normal.z, 4)));
+
+    Value result = Value::makeObject();
+    result.object.emplace_back("hit", Value::makeBool(sample.hit));
+    result.object.emplace_back("distance", Value::makeNumber(formatDouble(sample.distance, 6)));
+    result.object.emplace_back("depth", Value::makeNumber(formatDouble(sample.depth, 6)));
+    result.object.emplace_back("material", makeNumber(static_cast<i64>(sample.material)));
+    result.object.emplace_back("face", makeNumber(static_cast<i64>(sample.face)));
+    result.object.emplace_back("normal", std::move(normal));
+    return successResponse(id, toolResult(false, ara::json::dump(result)));
 }
 
 std::string Session::toolRunFrames(const Value &id, const Value &arguments) {
