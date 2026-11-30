@@ -62,6 +62,7 @@ A frame without a window, written to a PNG (no display needed at all):
 | Flag | Meaning |
 |---|---|
 | `--headless` | no window, no surface, no swapchain; needs `--frames` |
+| `--mcp` | serve the MCP control surface on stdio (headless, single instance; no `--frames`/`--capture`) |
 | `--frames N` | run N frames and exit (1..10000000). Windows default: until close/quit signal |
 | `--width W --height H` | frame size. Windowed default 1920x1080, headless default 640x480 |
 | `--capture PATH.png` | write one frame as a PNG |
@@ -87,6 +88,49 @@ error (unknown flag, missing value, `--width 0`, `--headless` without `--frames`
   the swapchain. The writer is `src/core/Png.cpp` (stored deflate blocks, no
   zlib/libpng dependency).
 
+## MCP control surface (`--mcp`)
+
+`./build/debug/src/ara --mcp [--width W --height H] [--no-validation] [--log-file PATH]`
+is a long-lived headless server speaking JSON-RPC 2.0 over stdio, one message
+per line. It refuses `--frames`, `--capture` and `--capture-frame` (usage error,
+exit 2): frames and captures are commands, not a run budget.
+
+- **stdout is the protocol.** Only JSON-RPC frames are written there; the log
+  stays on stderr or `--log-file`, and `--help` never mixes with the protocol.
+- **One thread.** The loop polls stdin with a 200 ms timeout and steps frames in
+  the same thread, so nothing in `Application`/`VulkanContext` is shared and
+  `SIGTERM` lands in well under a second.
+- **Single instance.** The MCP process holds an exclusive `flock` on
+  `$XDG_RUNTIME_DIR/ara.lock` (unset *or* empty falls back to
+  `/tmp/ara-<uid>.lock`, mode 0600). A second `--mcp` exits 1 naming the lock
+  file. The CLI modes take no lock, so parallel QA runs still work.
+- `quit`, `SIGTERM`/`SIGINT` and stdin EOF all shut down cleanly (exit 0); a
+  fatal runtime failure (init, device lost, unwritable stdout) exits 1; invalid
+  argv still exits 2.
+
+Methods: `initialize` (echoes the client's protocolVersion when it is one of
+`2025-06-18`/`2025-03-26`/`2024-11-05`, else the newest), `notifications/initialized`
+(no response), `ping`, `tools/list`, `tools/call`. Bad JSON → `-32700`, unknown
+method → `-32601`, bad params or unknown tool → `-32602`; the server answers and
+keeps running. A tool result is
+`{content:[{type:"text",text:"<compact JSON>"}],isError:bool}`.
+
+| Tool | Arguments | Result text |
+|---|---|---|
+| `state.get` | — | `frame`, `sim_time_s`, `wall_time_s`, `fps` (frames / wall time since init), `mode`, `headless`, `validation`, `extent`, `capture_done` |
+| `run.frames` | `n` (1..1000000), `timeout_ms` (default 10000) | `frame`, `advanced`, `timed_out`; the deadline and the quit flag are checked between frames |
+| `capture` | `path` | `path`, `width`, `height`, `bytes`; same readback + PNG rule as `--capture`, size from the output image |
+| `quit` | — | `{ok:true}`, then a clean shutdown |
+
+```sh
+printf '%s\n' \
+ '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+ '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run.frames","arguments":{"n":90}}}' \
+ '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"capture","arguments":{"path":"/tmp/f.png"}}}' \
+ '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"quit","arguments":{}}}' \
+ | ./build/debug/src/ara --mcp --width 320 --height 240
+```
+
 ## Shaders
 
 `assets/shaders/*.slang` are compiled to SPIR-V at build time by `slangc`
@@ -103,7 +147,8 @@ in `src/CMakeLists.txt` and load `<name>.spv` from `ARA_SHADER_DIR`.
 ```
 src/main.cpp            entry point: parse args, install signal handlers, init/run/shutdown
 src/app/                Application: init sequence, frame loops (windowed/headless),
-                        compute pass; Cli: argument parser
+                        one offscreen frame step, compute pass; Cli: argument parser;
+                        Mcp: JSON-RPC stdio server; Json: strict parser/writer
 src/core/               Base.h (types/aliases), Log, Error, Signals (quit flag),
                         Types (glm aliases), Png: 8-bit RGB PNG writer for the capture
 src/platform/           Window (GLFW), InputManager (not wired yet), Timer
@@ -125,8 +170,10 @@ executable `ara`. Link order matters; keep the dependency direction one-way.
 - `InputManager` exists but is never instantiated; only GLFW close events are used.
 - `SlangCompiler::compileFile` compiles shaders at runtime and is **dead code**
   right now; the build-time `slangc` step is what feeds the app.
-- No tests, no CI, no MCP/RPC yet. The CLI, the headless run and the PNG capture
-  exist (see "Run modes and the CLI").
+- No tests, no CI. The CLI, the headless run, the PNG capture and the MCP
+  control surface (`--mcp`: `state.get`, `run.frames`, `capture`, `quit`) exist;
+  `camera.set`, `world.edit`, `bench.report`, `log.tail`, log level filtering
+  and a separate `ara-mcp` binary do not.
 - `Window` owns GLFW: `glfwInit` happens in `Window::init`, `glfwTerminate` in its
   destructor, and GLFW is never touched by a headless run.
 - Validation layers are enabled by default and a normal run is silent (no

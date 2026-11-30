@@ -38,6 +38,15 @@ Headless — no window, no display, no GLFW — with a PNG of the last frame:
 `--help` lists every flag. Exit codes: `0` success (including a run stopped by
 `SIGTERM`/`SIGINT`), `1` runtime failure, `2` bad usage.
 
+### Control surface (MCP)
+
+`./build/debug/src/ara --mcp --width 320 --height 240` is a headless server
+speaking JSON-RPC 2.0 on stdio, one message per line. Tools: `state.get`,
+`run.frames`, `capture`, `quit`. It is single-instance (exclusive lock under
+`$XDG_RUNTIME_DIR`, falling back to `/tmp`) and keeps stdout for protocol frames
+only — the log goes to stderr or `--log-file`. Message shapes and the full tool
+list are in [AGENTS.md](AGENTS.md).
+
 ## Where things are
 
 `src/app` frame loop and rendering glue, `src/gpu` Vulkan plumbing,
