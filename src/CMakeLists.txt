@@ -18,6 +18,21 @@ target_link_libraries(ara-core PRIVATE
     ara-flags
 )
 
+# ── World library (brick map, voxel format — CPU only) ─────────────────
+add_library(ara-world STATIC
+    world/BrickMap.cpp
+)
+target_include_directories(ara-world PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/world"
+)
+target_link_libraries(ara-world PUBLIC
+    ara-core
+)
+target_link_libraries(ara-world PRIVATE
+    ara-flags
+)
+
 # ── Platform library (window, input, timer) ────────────────────────────
 add_library(ara-platform STATIC
     platform/Window.cpp
