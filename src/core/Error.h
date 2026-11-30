@@ -20,6 +20,9 @@ enum class ErrorCode : u32 {
     // General
     InvalidArgument,
     WindowCreationFailed,
+    // A SIGTERM/SIGINT landed while a blocking wait was in progress: the caller
+    // must leave the loop and shut down normally (this is not a failure).
+    QuitRequested,
 };
 
 template <typename T> using Result = std::expected<T, ErrorCode>;

@@ -4,6 +4,7 @@
 add_library(ara-core STATIC
     core/Log.cpp
     core/Error.cpp
+    core/Signals.cpp
 )
 target_include_directories(ara-core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"

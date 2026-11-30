@@ -17,6 +17,10 @@ class Window;
 class VulkanContext {
   public:
     static constexpr u32 kMaxFramesInFlight = 2;
+    // Consecutive OUT_OF_DATE acquires (each followed by a swapchain rebuild) a
+    // frame start tolerates before the surface is treated as broken. A minimised
+    // window is not counted: it waits for the compositor instead.
+    static constexpr u32 kMaxAcquireRetries = 3;
 
     VulkanContext() = default;
     ~VulkanContext();
@@ -40,9 +44,13 @@ class VulkanContext {
     // ── Frame cycle ─────────────────────────────────────────────────
     u32 currentFrame() const { return m_frameIndex; }
     // Acquires a swapchain image and starts the frame's command buffer.
-    // VK_ERROR_OUT_OF_DATE_KHR is handled here (recreate + retry): the fence is
-    // only reset once an image was acquired, so no frame is left half-started.
-    void beginFrame(u32 &imageIndex);
+    // VK_ERROR_OUT_OF_DATE_KHR is handled here (recreate + retry, capped): the
+    // fence is only reset once an image was acquired, so no frame is left
+    // half-started. Fails with ErrorCode::QuitRequested when a quit signal lands
+    // during the retry path, and with SwapchainCreationFailed when the surface
+    // keeps refusing images after the retry budget — in both cases the caller
+    // must not reach endFrame().
+    Result<void> beginFrame(u32 &imageIndex);
     void endFrame(u32 imageIndex); // submit + present
 
     VkCommandBuffer currentCommandBuffer() const;
@@ -54,7 +62,12 @@ class VulkanContext {
     VkImage swapchainImage(u32 index) const;
     u32 swapchainImageCount() const { return m_swapchainImageCount; }
 
-    void recreateSwapchain(const Window &window);
+    // Rebuilds the swapchain, its views and its per-image present semaphores.
+    // Creates the new swapchain before releasing the old one, so on failure the
+    // previous one is still whole; the failure is returned (never swallowed), and
+    // the caller must stop presenting instead of continuing with an empty
+    // semaphore vector.
+    Result<void> recreateSwapchain(const Window &window);
 
   private:
     // ── Init sub-steps ──────────────────────────────────────────────
@@ -66,7 +79,9 @@ class VulkanContext {
     Result<void> createSwapchain();
     Result<void> createRenderFinishedSemaphores();
     void destroyRenderFinishedSemaphores();
-    void waitUntilFramebufferIsUsable();
+    // True while the window has a size a surface can present to (a minimised
+    // window reports 0x0 and cannot hand out images).
+    bool framebufferIsUsable() const;
     Result<void> createSyncObjects();
     Result<void> createCommandPool();
 

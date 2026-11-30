@@ -2,6 +2,7 @@
 
 #include "app/Application.h"
 #include "core/Log.h"
+#include "core/Signals.h"
 
 #include <csignal>
 
@@ -33,9 +34,14 @@ int main() {
             return 1;
         }
 
-        app.run();      // returns on window close, SIGTERM or SIGINT
+        // Returns on window close, SIGTERM or SIGINT (exit 0); fails only when
+        // the swapchain cannot be rebuilt, which is an environment error.
+        auto runResult = app.run();
         app.shutdown(); // explicit, and the destructor's second call is a no-op
+        if (!runResult) {
+            LOG_ERROR("Run aborted: %s", errorString(runResult.error()));
+            return 1;
+        }
     }
-
     return 0;
 }

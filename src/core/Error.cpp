@@ -24,6 +24,8 @@ const char *errorString(ErrorCode code) {
         return "Invalid argument";
     case ErrorCode::WindowCreationFailed:
         return "Window creation failed";
+    case ErrorCode::QuitRequested:
+        return "Quit requested";
     }
     return "Unknown error";
 }

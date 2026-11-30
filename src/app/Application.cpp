@@ -2,6 +2,7 @@
 
 #include "app/Application.h"
 #include "core/Log.h"
+#include "core/Signals.h"
 #include "gpu/DescriptorManager.h"
 #include "gpu/Texture.h"
 #include "gpu/VulkanContext.h"
@@ -13,12 +14,6 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
-
-namespace ara {
-
-volatile std::sig_atomic_t g_quitRequested = 0;
-
-} // namespace ara
 
 // ── Construction / Destruction ────────────────────────────────────────
 
@@ -157,7 +152,7 @@ Result<void> Application::initPipeline() {
 
 // ── Main loop ─────────────────────────────────────────────────────────
 
-void Application::run() {
+Result<void> Application::run() {
     Timer timer;
 
     while (!m_window->shouldClose() && ara::g_quitRequested == 0) {
@@ -174,17 +169,31 @@ void Application::run() {
             const VkExtent2D swapExtent = m_vulkan->swapchainExtent();
             LOG_INFO("Framebuffer resize: %ux%u -> %ux%u", swapExtent.width, swapExtent.height,
                      fbWidth, fbHeight);
-            m_vulkan->recreateSwapchain(*m_window);
+            auto rebuilt = m_vulkan->recreateSwapchain(*m_window);
+            if (!rebuilt) {
+                LOG_ERROR("Swapchain rebuild failed on resize: %s", errorString(rebuilt.error()));
+                return std::unexpected(rebuilt.error());
+            }
             m_lastFramebufferWidth = fbWidth;
             m_lastFramebufferHeight = fbHeight;
         }
 
         updateFrame(timer.deltaTime());
 
-        // beginFrame handles OUT_OF_DATE itself (recreate + retry), so a frame
-        // that started here always reaches endFrame.
+        // beginFrame handles OUT_OF_DATE itself (recreate + retry, capped), so a
+        // frame that started here always reaches endFrame. It only fails when the
+        // swapchain cannot be rebuilt at all, or when a quit signal lands in the
+        // middle of that retry path.
         u32 imageIndex = 0;
-        m_vulkan->beginFrame(imageIndex);
+        auto begun = m_vulkan->beginFrame(imageIndex);
+        if (!begun) {
+            if (begun.error() == ErrorCode::QuitRequested) {
+                LOG_INFO("Quit requested while waiting for a swapchain image");
+                break;
+            }
+            LOG_ERROR("Frame start failed: %s", errorString(begun.error()));
+            return std::unexpected(begun.error());
+        }
 
         // The swapchain may have been rebuilt while acquiring (OUT_OF_DATE):
         // resize the storage image to the extent actually being presented.
@@ -195,7 +204,7 @@ void Application::run() {
             if (!rebuildResult) {
                 LOG_ERROR("Failed to recreate output image: %s",
                           errorString(rebuildResult.error()));
-                break;
+                return std::unexpected(rebuildResult.error());
             }
         }
 
@@ -208,6 +217,7 @@ void Application::run() {
 
     LOG_INFO("Ran %u frames in %.2fs (avg %.2f ms/frame)", m_frameCount, m_time,
              m_time * 1000.0 / static_cast<f64>(std::max(m_frameCount, 1u)));
+    return {};
 }
 
 Result<void> Application::rebuildOutputImage() {

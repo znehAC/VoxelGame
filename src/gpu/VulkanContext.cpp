@@ -7,6 +7,7 @@
 #include <vk_mem_alloc.h>
 
 #include "core/Log.h"
+#include "core/Signals.h"
 #include "gpu/VulkanContext.h"
 #include "platform/Window.h"
 
@@ -56,6 +57,57 @@ static void destroyDebugMessenger(VkInstance instance, VkDebugUtilsMessengerEXT 
         vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT"));
     if (vkDestroyDebugUtilsMessengerEXT) {
         vkDestroyDebugUtilsMessengerEXT(instance, messenger, nullptr);
+    }
+}
+
+// Short name for a VkResult, so an error line says what went wrong next to the
+// numeric code (the numbers alone are unreadable in a log).
+static const char *vkResultName(VkResult result) {
+    switch (result) {
+    case VK_SUCCESS:
+        return "SUCCESS";
+    case VK_NOT_READY:
+        return "NOT_READY";
+    case VK_TIMEOUT:
+        return "TIMEOUT";
+    case VK_EVENT_SET:
+        return "EVENT_SET";
+    case VK_EVENT_RESET:
+        return "EVENT_RESET";
+    case VK_INCOMPLETE:
+        return "INCOMPLETE";
+    case VK_ERROR_OUT_OF_HOST_MEMORY:
+        return "OUT_OF_HOST_MEMORY";
+    case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+        return "OUT_OF_DEVICE_MEMORY";
+    case VK_ERROR_INITIALIZATION_FAILED:
+        return "INITIALIZATION_FAILED";
+    case VK_ERROR_DEVICE_LOST:
+        return "DEVICE_LOST";
+    case VK_ERROR_MEMORY_MAP_FAILED:
+        return "MEMORY_MAP_FAILED";
+    case VK_ERROR_LAYER_NOT_PRESENT:
+        return "LAYER_NOT_PRESENT";
+    case VK_ERROR_EXTENSION_NOT_PRESENT:
+        return "EXTENSION_NOT_PRESENT";
+    case VK_ERROR_FEATURE_NOT_PRESENT:
+        return "FEATURE_NOT_PRESENT";
+    case VK_ERROR_INCOMPATIBLE_DRIVER:
+        return "INCOMPATIBLE_DRIVER";
+    case VK_ERROR_TOO_MANY_OBJECTS:
+        return "TOO_MANY_OBJECTS";
+    case VK_ERROR_FORMAT_NOT_SUPPORTED:
+        return "FORMAT_NOT_SUPPORTED";
+    case VK_ERROR_SURFACE_LOST_KHR:
+        return "SURFACE_LOST";
+    case VK_ERROR_NATIVE_WINDOW_IN_USE_KHR:
+        return "NATIVE_WINDOW_IN_USE";
+    case VK_SUBOPTIMAL_KHR:
+        return "SUBOPTIMAL";
+    case VK_ERROR_OUT_OF_DATE_KHR:
+        return "OUT_OF_DATE";
+    default:
+        return "UNKNOWN_RESULT";
     }
 }
 
@@ -162,7 +214,7 @@ void VulkanContext::shutdown() {
 
 // ── Frame cycle ───────────────────────────────────────────────────────
 
-void VulkanContext::beginFrame(u32 &imageIndex) {
+Result<void> VulkanContext::beginFrame(u32 &imageIndex) {
     ARA_ASSERT(m_window != nullptr, "beginFrame called without a window");
 
     auto &frame = m_frames[m_frameIndex];
@@ -177,25 +229,53 @@ void VulkanContext::beginFrame(u32 &imageIndex) {
         m_window->framebufferSize(width, height);
         if (width != m_lastRecreateWindowExtent.width ||
             height != m_lastRecreateWindowExtent.height) {
-            recreateSwapchain(*m_window);
+            auto rebuilt = recreateSwapchain(*m_window);
+            if (!rebuilt) {
+                return rebuilt;
+            }
         }
     }
 
-    // Acquire, recreating and retrying on OUT_OF_DATE. The fence is deliberately
+    // Acquire, rebuilding and retrying on OUT_OF_DATE. The fence is deliberately
     // not touched here: it stays signalled until an image was acquired, so a
     // failed acquire never leaves a reset fence behind for the next wait.
-    for (u32 attempt = 0;; ++attempt) {
+    //
+    // Two limits keep this loop honest:
+    //   - a quit request is checked on every pass, retries included, so SIGTERM
+    //     never depends on the acquire succeeding;
+    //   - consecutive OUT_OF_DATE rebuilds are capped, so a surface that can
+    //     never hand out an image ends the process instead of spinning forever.
+    // A minimised window is not a retry: it has no usable size until the
+    // compositor gives it one, so the loop waits for it (and still answers
+    // signals every pass).
+    u32 retries = 0;
+    for (;;) {
+        if (ara::g_quitRequested != 0) {
+            return std::unexpected(ErrorCode::QuitRequested);
+        }
+
         vkWaitForFences(m_device, 1, &frame.fence, VK_TRUE, UINT64_MAX);
 
         VkResult result = vkAcquireNextImageKHR(m_device, m_swapchain, UINT64_MAX,
                                                 frame.imageAvailable, VK_NULL_HANDLE, &imageIndex);
         if (result == VK_ERROR_OUT_OF_DATE_KHR) {
-            // Minimised windows bounce here every time: keep the loop from
-            // spinning at full speed while the surface has no usable size.
-            if (attempt > 0) {
-                waitUntilFramebufferIsUsable();
+            if (!framebufferIsUsable()) {
+                // Minimised (0x0) or otherwise unsized: nothing to rebuild yet.
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                continue;
             }
-            recreateSwapchain(*m_window);
+            if (retries >= kMaxAcquireRetries) {
+                LOG_ERROR("Swapchain acquire still OUT_OF_DATE after %u rebuilds; giving up",
+                          retries);
+                return std::unexpected(ErrorCode::SwapchainCreationFailed);
+            }
+            ++retries;
+            LOG_DEBUG("Acquire returned OUT_OF_DATE; rebuilding swapchain (%u/%u)", retries,
+                      kMaxAcquireRetries);
+            auto rebuilt = recreateSwapchain(*m_window);
+            if (!rebuilt) {
+                return rebuilt;
+            }
             continue;
         }
         ARA_ASSERT(result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR,
@@ -215,6 +295,7 @@ void VulkanContext::beginFrame(u32 &imageIndex) {
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(frame.commandBuffer, &beginInfo);
+    return {};
 }
 
 void VulkanContext::endFrame(u32 imageIndex) {
@@ -267,17 +348,14 @@ void VulkanContext::endFrame(u32 imageIndex) {
     m_frameIndex = (m_frameIndex + 1) % kMaxFramesInFlight;
 }
 
-void VulkanContext::waitUntilFramebufferIsUsable() {
+bool VulkanContext::framebufferIsUsable() const {
     if (m_window == nullptr) {
-        return;
+        return false;
     }
     u32 width = 0;
     u32 height = 0;
     m_window->framebufferSize(width, height);
-    if (width <= 1 || height <= 1) {
-        // Minimised (or 1x1): give the compositor a beat before trying again.
-        std::this_thread::sleep_for(std::chrono::milliseconds(16));
-    }
+    return width > 1 && height > 1;
 }
 
 VkCommandBuffer VulkanContext::currentCommandBuffer() const {
@@ -446,7 +524,13 @@ Result<void> VulkanContext::createDevice(const DeviceFeatures &features) {
     info.pQueueCreateInfos = &queueInfo;
     info.enabledExtensionCount = static_cast<u32>(deviceExtensions.size());
     info.ppEnabledExtensionNames = deviceExtensions.data();
-    info.pNext = features.buildChain();
+
+    // The pNext chain stores a pointer into the DeviceFeatures object itself, so
+    // the object handed to the driver has to be a local that lives through the
+    // call: buildChain() relinks the chain to this copy instead of leaving a
+    // pointer aimed at whatever the caller passed in (NRVO is not a contract).
+    DeviceFeatures chain = features;
+    info.pNext = chain.buildChain();
 
     VkResult result = vkCreateDevice(m_physicalDevice, &info, nullptr, &m_device);
     if (result != VK_SUCCESS) {
@@ -543,7 +627,8 @@ Result<void> VulkanContext::createSwapchain() {
 
     VkResult result = vkCreateSwapchainKHR(m_device, &info, nullptr, &m_swapchain);
     if (result != VK_SUCCESS) {
-        LOG_ERROR("vkCreateSwapchainKHR failed: %d", static_cast<int>(result));
+        LOG_ERROR("vkCreateSwapchainKHR failed: %d (%s)", static_cast<int>(result),
+                  vkResultName(result));
         return std::unexpected(ErrorCode::SwapchainCreationFailed);
     }
 
@@ -589,8 +674,9 @@ Result<void> VulkanContext::createSwapchain() {
     return {};
 }
 
-void VulkanContext::recreateSwapchain(const Window &window) {
-    // Wait for device to finish
+Result<void> VulkanContext::recreateSwapchain(const Window &window) {
+    // Wait for device to finish: the views and the per-image semaphores below
+    // must have nothing in flight behind them.
     vkDeviceWaitIdle(m_device);
 
     u32 windowWidth = 0;
@@ -598,29 +684,20 @@ void VulkanContext::recreateSwapchain(const Window &window) {
     window.framebufferSize(windowWidth, windowHeight);
     m_lastRecreateWindowExtent = {windowWidth, windowHeight};
 
-    // Destroy old swapchain views
-    for (auto &view : m_swapchainViews) {
-        vkDestroyImageView(m_device, view, nullptr);
-    }
-    m_swapchainViews.clear();
-
-    // The semaphores follow the images: with the device idle nothing waits on
-    // the old ones any more, so they can go and be recreated for the new set.
-    destroyRenderFinishedSemaphores();
-
-    VkSwapchainKHR oldSwapchain = m_swapchain;
-
     // Re-create with new window size
     VkSurfaceCapabilitiesKHR caps;
     vkGetPhysicalDeviceSurfaceCapabilitiesKHR(m_physicalDevice, m_surface, &caps);
 
     VkExtent2D prevExtent = m_swapchainExtent;
-    m_swapchainExtent = caps.currentExtent;
+    VkExtent2D newExtent = caps.currentExtent;
     if (caps.currentExtent.width == UINT32_MAX || caps.currentExtent.height == UINT32_MAX) {
-        m_swapchainExtent = prevExtent; // Keep previous extent
+        newExtent = prevExtent; // Keep previous extent
     }
-    m_swapchainExtent.width = std::max(m_swapchainExtent.width, 1u);
-    m_swapchainExtent.height = std::max(m_swapchainExtent.height, 1u);
+    newExtent.width = std::max(newExtent.width, 1u);
+    newExtent.height = std::max(newExtent.height, 1u);
+
+    VkSwapchainKHR oldSwapchain = m_swapchain;
+    VkSwapchainKHR newSwapchain = VK_NULL_HANDLE;
 
     VkSwapchainCreateInfoKHR info{};
     info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
@@ -628,7 +705,7 @@ void VulkanContext::recreateSwapchain(const Window &window) {
     info.minImageCount = m_swapchainImageCount;
     info.imageFormat = m_swapchainFormat;
     info.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-    info.imageExtent = m_swapchainExtent;
+    info.imageExtent = newExtent;
     info.imageArrayLayers = 1;
     info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -640,8 +717,29 @@ void VulkanContext::recreateSwapchain(const Window &window) {
     info.clipped = VK_TRUE;
     info.oldSwapchain = oldSwapchain;
 
-    vkCreateSwapchainKHR(m_device, &info, nullptr, &m_swapchain);
-    vkDestroySwapchainKHR(m_device, oldSwapchain, nullptr);
+    // Create before releasing anything: if this fails, the old swapchain, its
+    // views and its semaphores are still whole and the caller can shut down from
+    // a valid state instead of presenting through a half-torn structure.
+    VkResult result = vkCreateSwapchainKHR(m_device, &info, nullptr, &newSwapchain);
+    if (result != VK_SUCCESS) {
+        LOG_ERROR("vkCreateSwapchainKHR failed on recreate: %d (%s)", static_cast<int>(result),
+                  vkResultName(result));
+        m_swapchainStale = false; // do not keep retrying a surface that refuses
+        return std::unexpected(ErrorCode::SwapchainCreationFailed);
+    }
+
+    // The device is idle, so the old views and semaphores can go now.
+    for (auto &view : m_swapchainViews) {
+        vkDestroyImageView(m_device, view, nullptr);
+    }
+    m_swapchainViews.clear();
+    destroyRenderFinishedSemaphores();
+
+    m_swapchain = newSwapchain;
+    if (oldSwapchain != VK_NULL_HANDLE) {
+        vkDestroySwapchainKHR(m_device, oldSwapchain, nullptr);
+    }
+    m_swapchainExtent = newExtent;
 
     // Re-acquire images
     vkGetSwapchainImagesKHR(m_device, m_swapchain, &m_swapchainImageCount, nullptr);
@@ -665,17 +763,26 @@ void VulkanContext::recreateSwapchain(const Window &window) {
             .baseArrayLayer = 0,
             .layerCount = 1,
         };
-        VK_CHECK(vkCreateImageView(m_device, &viewInfo, nullptr, &m_swapchainViews[i]));
+        result = vkCreateImageView(m_device, &viewInfo, nullptr, &m_swapchainViews[i]);
+        if (result != VK_SUCCESS) {
+            LOG_ERROR("vkCreateImageView failed on recreate: %d (%s)", static_cast<int>(result),
+                      vkResultName(result));
+            return std::unexpected(ErrorCode::SwapchainCreationFailed);
+        }
     }
 
+    // Without these the present path has nothing to wait on: endFrame asserts on
+    // an out-of-range index, so a failure here has to stop the loop, not leave
+    // an empty vector behind.
     Result<void> semResult = createRenderFinishedSemaphores();
     if (!semResult) {
         LOG_ERROR("Failed to recreate present semaphores: %s", errorString(semResult.error()));
-        return;
+        return semResult;
     }
     m_swapchainStale = false;
 
     LOG_INFO("Swapchain recreated: %ux%u", m_swapchainExtent.width, m_swapchainExtent.height);
+    return {};
 }
 
 // ── Per-image present semaphores ──────────────────────────────────────

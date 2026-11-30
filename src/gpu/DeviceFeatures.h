@@ -11,8 +11,11 @@ struct DeviceFeatures {
 
     DeviceFeatures();
 
-    // Build the pNext chain for VkDeviceCreateInfo
-    const void *buildChain() const;
+    // Build the pNext chain for VkDeviceCreateInfo.
+    // Non-const on purpose: the chain stores a pointer into this object
+    // (vk12.pNext = &vk13), so every copy has to be relinked here before use.
+    // Do not rely on copy elision/NRVO to keep that pointer valid.
+    const void *buildChain();
 
     // Query supported features from a physical device
     static DeviceFeatures query(VkPhysicalDevice physDev);

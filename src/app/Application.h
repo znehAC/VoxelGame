@@ -3,8 +3,8 @@
 
 #include "core/Base.h"
 #include "core/Error.h"
+#include "core/Signals.h"
 #include "core/Types.h"
-#include <csignal>
 #include <vulkan/vulkan.h>
 
 // Forward
@@ -16,14 +16,6 @@ class ShaderRegistry;
 class Texture;
 struct GLFWwindow;
 
-namespace ara {
-
-// Set to 1 by the SIGTERM/SIGINT handler installed in main(); the frame loop
-// polls it and leaves. Plain sig_atomic_t so the handler stays async-signal-safe.
-extern volatile std::sig_atomic_t g_quitRequested;
-
-} // namespace ara
-
 class Application {
   public:
     Application();
@@ -33,7 +25,10 @@ class Application {
     Application &operator=(const Application &) = delete;
 
     Result<void> init();
-    void run();
+    // Runs the frame loop until the window closes or a quit signal lands.
+    // Fails only on an unrecoverable environment error (the swapchain could not
+    // be rebuilt), so the caller can exit with a non-zero code.
+    Result<void> run();
     void shutdown();
 
   private:

@@ -63,7 +63,8 @@ in `src/CMakeLists.txt` and load `<name>.spv` from `ARA_SHADER_DIR`.
 ```
 src/main.cpp            entry point: init, run, shutdown
 src/app/                Application: init sequence, frame loop, compute + blit
-src/core/               Base.h (types/aliases), Log, Error, Types (glm aliases)
+src/core/               Base.h (types/aliases), Log, Error, Signals (quit flag),
+                        Types (glm aliases)
 src/platform/           Window (GLFW), InputManager (not wired yet), Timer
 src/gpu/                VulkanContext (instance/device/swapchain), Swapchain,
                         DescriptorManager, CommandContext, Buffer, Texture,
@@ -91,6 +92,12 @@ executable `ara`. Link order matters; keep the dependency direction one-way.
   swapchain image.
 - `SIGTERM`/`SIGINT` stop the frame loop and exit with 0. `ARA_LOG_FILE=<path>`
   mirrors the log into a file; every line carries `YYYY-MM-DD HH:MM:SS.mmm`.
+- Starting a frame tolerates up to 3 consecutive `OUT_OF_DATE` swapchain
+  rebuilds and then stops the process with `LOG_ERROR`; a failed rebuild is
+  logged with the `VkResult` number and name and also stops it (exit 1). The
+  quit flag is checked on every pass of that retry loop, so `SIGTERM` exits 0
+  even while the surface refuses images; a minimised window (0x0 framebuffer)
+  waits for the compositor instead of counting a retry.
 
 ## Git rules
 

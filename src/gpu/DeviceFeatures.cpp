@@ -20,10 +20,17 @@ DeviceFeatures::DeviceFeatures() {
     vk12.bufferDeviceAddress = VK_TRUE;
     vk12.scalarBlockLayout = VK_TRUE;
     vk12.timelineSemaphore = VK_TRUE;
-    vk12.pNext = &vk13;
 }
 
-const void *DeviceFeatures::buildChain() const { return &vk12; }
+// The chain points at this object's own vk13 member. A copy of DeviceFeatures
+// copies that pointer still aimed at the source object — which only "works"
+// while the source outlives the copy and the compiler happens not to move
+// anything. Relinking at the moment of use makes the lifetime explicit: pass a
+// local that lives through vkCreateDevice and let this method repair the chain.
+const void *DeviceFeatures::buildChain() {
+    vk12.pNext = &vk13;
+    return &vk12;
+}
 
 DeviceFeatures DeviceFeatures::query(VkPhysicalDevice physDev) {
     DeviceFeatures f;
