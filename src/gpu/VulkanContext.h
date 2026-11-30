@@ -47,6 +47,9 @@ class VulkanContext {
 
     // ── Frame cycle ─────────────────────────────────────────────────
     u32 currentFrame() const { return m_frameIndex; }
+    // Slot of the most recent submit (currentFrame() has already advanced by
+    // then). Its images produced the last finished frame; read those back.
+    u32 lastSubmittedFrame() const { return m_lastSubmittedFrame; }
     // Acquires a swapchain image and starts the frame's command buffer.
     // VK_ERROR_OUT_OF_DATE_KHR is handled here (recreate + retry, capped): the
     // fence is only reset once an image was acquired, so no frame is left

@@ -125,14 +125,19 @@ class Application {
     std::unique_ptr<DescriptorManager> m_descriptors;
     std::unique_ptr<SlangCompiler> m_slang;
     std::unique_ptr<ShaderRegistry> m_registry;
-    std::unique_ptr<Texture> m_outputImage;
     std::unique_ptr<ImageReadback> m_readback;
 
-    // ── G-buffer (card #44): written by the visibility pass, read by shade ──
-    std::unique_ptr<Texture> m_gDepth;    // R32F, linear view depth (m)
-    std::unique_ptr<Texture> m_gDistance; // R32F, euclidean distance (m)
-    std::unique_ptr<Texture> m_gNormal;   // A2B10G10R10_UNORM, normal + face axis
-    std::unique_ptr<Texture> m_gMaterial; // R16_UINT, voxel id
+    // ── Frame targets (card #54): one output image and one set of G-buffers
+    // per frame in flight, indexed by the frame's slot, so a frame never writes
+    // an image that another in-flight frame may still be reading.
+    struct SlotImages {
+        std::unique_ptr<Texture> output;
+        std::unique_ptr<Texture> gDepth;    // R32F, linear view depth (m)
+        std::unique_ptr<Texture> gDistance; // R32F, euclidean distance (m)
+        std::unique_ptr<Texture> gNormal;   // A2B10G10R10_UNORM, normal + face axis
+        std::unique_ptr<Texture> gMaterial; // R16_UINT, voxel id
+    };
+    std::array<SlotImages, kFrameSlots> m_slotImages;
 
     // ── World and camera (card #43) ────────────────────────────────
     std::unique_ptr<ara::BrickMap> m_world;
@@ -185,9 +190,10 @@ class Application {
     Result<void> runHeadless();
     Result<void> runMcp(); // implemented in Mcp.cpp
 
-    // Two compute passes (visibility -> shade) into m_outputImage; leaves the
-    // output and the four G-buffers in TRANSFER_SRC_OPTIMAL for readback.
-    void recordCompute(VkCommandBuffer cmd);
+    // Two compute passes (visibility -> shade) into the slot's output image;
+    // leaves that output and its four G-buffers in TRANSFER_SRC_OPTIMAL for
+    // readback.
+    void recordCompute(VkCommandBuffer cmd, u32 slot);
     // Compute passes + blit of the output image into the acquired swapchain image.
     void recordFrame(VkCommandBuffer cmd, u32 swapchainImageIndex);
     void updateFrame(f64 dt);

@@ -120,11 +120,9 @@ void Application::shutdown() {
     m_worldPool.reset();
     m_worldTopGrid.reset();
     m_world.reset();
-    m_gMaterial.reset();
-    m_gNormal.reset();
-    m_gDistance.reset();
-    m_gDepth.reset();
-    m_outputImage.reset();
+    for (SlotImages &images : m_slotImages) {
+        images = SlotImages{};
+    }
     m_readback.reset();
     m_registry.reset();
     m_slang.reset();
@@ -156,8 +154,7 @@ Result<void> Application::initSlang() {
 }
 
 Result<void> Application::initOutputImage() {
-    m_outputImage = std::make_unique<Texture>();
-
+    // One output image per frame slot: the extent is the same for all of them.
     // Windowed: follow the swapchain (it may have been clamped to the surface).
     // Headless: the requested frame size, since there is no swapchain at all.
     u32 width = m_config.width;
@@ -168,41 +165,52 @@ Result<void> Application::initOutputImage() {
         height = extent.height;
     }
 
-    return m_outputImage->create(
-        m_vulkan->vmaAllocator(), width, height, VK_FORMAT_R16G16B16A16_SFLOAT,
-        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, "Output Storage Image");
+    for (SlotImages &images : m_slotImages) {
+        images.output = std::make_unique<Texture>();
+        auto r = images.output->create(
+            m_vulkan->vmaAllocator(), width, height, VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, "Output Storage Image");
+        if (!r) {
+            return r;
+        }
+    }
+    return {};
 }
 
-Result<void> Application::initGbuffers() {
-    m_gDepth = std::make_unique<Texture>();
-    m_gDistance = std::make_unique<Texture>();
-    m_gNormal = std::make_unique<Texture>();
-    m_gMaterial = std::make_unique<Texture>();
-    return createGbufferTextures();
-}
+Result<void> Application::initGbuffers() { return createGbufferTextures(); }
 
 Result<void> Application::createGbufferTextures() {
-    // The G-buffer follows the output image: same extent, storage + readback.
-    // Layout: depth and distance are R32F, normal packs n*0.5+0.5 into the RGB
-    // 10-bit fields with the dominant axis in the 2-bit alpha, material is the
-    // 16-bit voxel id.
-    const VkExtent2D extent = m_outputImage->extent();
+    // One G-buffer per frame slot, same extent as that slot's output image
+    // (all slots share the extent): storage + readback. Layout: depth and
+    // distance are R32F, normal packs n*0.5+0.5 into the RGB 10-bit fields with
+    // the dominant axis in the 2-bit alpha, material is the 16-bit voxel id.
+    const VkExtent2D extent = m_slotImages[0].output->extent();
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 
-    auto r = m_gDepth->create(m_vulkan->vmaAllocator(), extent.width, extent.height,
-                              VK_FORMAT_R32_SFLOAT, usage, "G-buffer depth");
-    if (!r)
-        return r;
-    r = m_gDistance->create(m_vulkan->vmaAllocator(), extent.width, extent.height,
-                            VK_FORMAT_R32_SFLOAT, usage, "G-buffer distance");
-    if (!r)
-        return r;
-    r = m_gNormal->create(m_vulkan->vmaAllocator(), extent.width, extent.height,
-                          VK_FORMAT_A2B10G10R10_UNORM_PACK32, usage, "G-buffer normal");
-    if (!r)
-        return r;
-    return m_gMaterial->create(m_vulkan->vmaAllocator(), extent.width, extent.height,
-                               VK_FORMAT_R16_UINT, usage, "G-buffer material");
+    for (SlotImages &images : m_slotImages) {
+        images.gDepth = std::make_unique<Texture>();
+        images.gDistance = std::make_unique<Texture>();
+        images.gNormal = std::make_unique<Texture>();
+        images.gMaterial = std::make_unique<Texture>();
+
+        auto r = images.gDepth->create(m_vulkan->vmaAllocator(), extent.width, extent.height,
+                                       VK_FORMAT_R32_SFLOAT, usage, "G-buffer depth");
+        if (!r)
+            return r;
+        r = images.gDistance->create(m_vulkan->vmaAllocator(), extent.width, extent.height,
+                                     VK_FORMAT_R32_SFLOAT, usage, "G-buffer distance");
+        if (!r)
+            return r;
+        r = images.gNormal->create(m_vulkan->vmaAllocator(), extent.width, extent.height,
+                                   VK_FORMAT_A2B10G10R10_UNORM_PACK32, usage, "G-buffer normal");
+        if (!r)
+            return r;
+        r = images.gMaterial->create(m_vulkan->vmaAllocator(), extent.width, extent.height,
+                                     VK_FORMAT_R16_UINT, usage, "G-buffer material");
+        if (!r)
+            return r;
+    }
+    return {};
 }
 
 Result<void> Application::initWorld() {
@@ -452,8 +460,8 @@ Result<void> Application::runWindowed() {
         }
 
         // The swapchain may have been rebuilt while acquiring (OUT_OF_DATE):
-        // resize the storage image to the extent actually being presented.
-        const VkExtent2D outExtent = m_outputImage->extent();
+        // resize the storage images to the extent actually being presented.
+        const VkExtent2D outExtent = outputExtent();
         const VkExtent2D newExtent = m_vulkan->swapchainExtent();
         if (outExtent.width != newExtent.width || outExtent.height != newExtent.height) {
             auto rebuildResult = rebuildOutputImage();
@@ -562,11 +570,12 @@ Result<void> Application::stepOffscreenFrame() {
 
     updateFrame(kHeadlessDelta);
 
+    const u32 slot = m_vulkan->currentFrame() % kFrameSlots;
     auto begun = m_vulkan->beginOffscreenFrame();
     if (!begun) {
         return begun;
     }
-    recordCompute(m_vulkan->currentCommandBuffer());
+    recordCompute(m_vulkan->currentCommandBuffer(), slot);
     auto ended = m_vulkan->endOffscreenFrame();
     if (!ended) {
         return ended;
@@ -580,16 +589,14 @@ Result<void> Application::rebuildOutputImage() {
     // images and their descriptor sets can be released safely.
     vkDeviceWaitIdle(m_vulkan->device());
 
-    m_outputImage.reset();
+    for (SlotImages &images : m_slotImages) {
+        images = SlotImages{};
+    }
     auto result = initOutputImage();
     if (!result)
         return result;
 
-    // The G-buffer follows the same extent as the output image.
-    m_gDepth.reset();
-    m_gDistance.reset();
-    m_gNormal.reset();
-    m_gMaterial.reset();
+    // The G-buffers follow the same extent as the output images.
     result = initGbuffers();
     if (!result)
         return result;
@@ -605,24 +612,30 @@ void Application::updateFrame(f64 dt) { m_time += dt; }
 
 // ── Frame recording ───────────────────────────────────────────────────
 
-void Application::recordCompute(VkCommandBuffer cmd) {
-    // Dispatch by the OUTPUT image: in a headless run there is no swapchain to
-    // take a size from, and a windowed run keeps the two extents in sync.
-    const VkExtent2D extent = m_outputImage->extent();
+void Application::recordCompute(VkCommandBuffer cmd, u32 slot) {
+    SlotImages &images = m_slotImages[slot];
+    // Dispatch by the slot's OUTPUT image: in a headless run there is no
+    // swapchain to take a size from, and a windowed run keeps the extents in
+    // sync. Every image this frame touches belongs to its own slot.
+    const VkExtent2D extent = images.output->extent();
     const u32 groupsX = (extent.width + 15) / 16;
     const u32 groupsY = (extent.height + 15) / 16;
 
     // ── 1. Transition output + G-buffer: UNDEFINED → GENERAL (compute write).
     // The G-buffers are rewritten from scratch every frame, so discarding the
-    // previous contents is exactly right.
-    transitionLayout(cmd, m_outputImage->image(), VK_IMAGE_LAYOUT_UNDEFINED,
+    // previous contents is exactly right; the images are per slot, so no other
+    // in-flight frame shares them.
+    transitionLayout(cmd, images.output->image(), VK_IMAGE_LAYOUT_UNDEFINED,
                      VK_IMAGE_LAYOUT_GENERAL);
-    transitionLayout(cmd, m_gDepth->image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-    transitionLayout(cmd, m_gDistance->image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-    transitionLayout(cmd, m_gNormal->image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-    transitionLayout(cmd, m_gMaterial->image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    transitionLayout(cmd, images.gDepth->image(), VK_IMAGE_LAYOUT_UNDEFINED,
+                     VK_IMAGE_LAYOUT_GENERAL);
+    transitionLayout(cmd, images.gDistance->image(), VK_IMAGE_LAYOUT_UNDEFINED,
+                     VK_IMAGE_LAYOUT_GENERAL);
+    transitionLayout(cmd, images.gNormal->image(), VK_IMAGE_LAYOUT_UNDEFINED,
+                     VK_IMAGE_LAYOUT_GENERAL);
+    transitionLayout(cmd, images.gMaterial->image(), VK_IMAGE_LAYOUT_UNDEFINED,
+                     VK_IMAGE_LAYOUT_GENERAL);
 
-    const u32 slot = m_vulkan->currentFrame() % kFrameSlots;
     const VkDescriptorSet set = m_descriptorSets[slot];
 
     // Animated clear colour (the shade pass paints its own sky; the constant is
@@ -650,8 +663,8 @@ void Application::recordCompute(VkCommandBuffer cmd) {
 
     // ── 3. Barrier: G-buffer writes visible to the shade pass ───────────
     VkImageMemoryBarrier gbufferBarriers[4]{};
-    const VkImage gbufferImages[4] = {m_gDepth->image(), m_gDistance->image(), m_gNormal->image(),
-                                      m_gMaterial->image()};
+    const VkImage gbufferImages[4] = {images.gDepth->image(), images.gDistance->image(),
+                                      images.gNormal->image(), images.gMaterial->image()};
     for (u32 i = 0; i < 4; ++i) {
         VkImageMemoryBarrier &barrier = gbufferBarriers[i];
         barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -671,7 +684,7 @@ void Application::recordCompute(VkCommandBuffer cmd) {
 
     // ── 5. Barrier: output + G-buffer visible to a transfer read ────────
     VkImageMemoryBarrier readbackBarriers[5]{};
-    readbackBarriers[0].image = m_outputImage->image();
+    readbackBarriers[0].image = images.output->image();
     for (u32 i = 0; i < 4; ++i) {
         readbackBarriers[i + 1].image = gbufferImages[i];
     }
@@ -688,12 +701,15 @@ void Application::recordCompute(VkCommandBuffer cmd) {
 }
 
 void Application::recordFrame(VkCommandBuffer cmd, u32 swapchainImageIndex) {
-    // Compute into the output image, then blit that into the swapchain image.
-    // After this call the output image sits in TRANSFER_SRC_OPTIMAL, which is
-    // exactly the layout the capture path reads it from.
-    recordCompute(cmd);
+    // Compute into this frame's slot output image, then blit that into the
+    // swapchain image. After this call the slot output sits in
+    // TRANSFER_SRC_OPTIMAL, which is exactly the layout the capture path reads
+    // it from.
+    const u32 slot = m_vulkan->currentFrame() % kFrameSlots;
+    SlotImages &images = m_slotImages[slot];
+    recordCompute(cmd, slot);
 
-    const VkExtent2D srcExtent = m_outputImage->extent();
+    const VkExtent2D srcExtent = images.output->extent();
     const VkExtent2D dstExtent = m_vulkan->swapchainExtent();
     VkImage scImage = m_vulkan->swapchainImage(swapchainImageIndex);
 
@@ -709,7 +725,7 @@ void Application::recordFrame(VkCommandBuffer cmd, u32 swapchainImageIndex) {
     blit.dstOffsets[0] = {0, 0, 0};
     blit.dstOffsets[1] = {static_cast<i32>(dstExtent.width), static_cast<i32>(dstExtent.height), 1};
 
-    vkCmdBlitImage(cmd, m_outputImage->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scImage,
+    vkCmdBlitImage(cmd, images.output->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scImage,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
 
     // ── 6. Transition swapchain: TRANSFER_DST → PRESENT_SRC ─────────
@@ -739,10 +755,13 @@ Result<void> Application::captureOutputImage(const std::string &path) {
         }
     }
 
-    const VkExtent2D extent = m_outputImage->extent();
+    // The last submitted frame wrote the images of its own slot.
+    const u32 slot = m_vulkan->lastSubmittedFrame() % kFrameSlots;
+    const SlotImages &images = m_slotImages[slot];
+    const VkExtent2D extent = images.output->extent();
     constexpr u32 kBytesPerPixel = 8; // R16G16B16A16_SFLOAT
 
-    auto pixels = m_readback->read(m_outputImage->image(), extent, kBytesPerPixel);
+    auto pixels = m_readback->read(images.output->image(), extent, kBytesPerPixel);
     if (!pixels) {
         return std::unexpected(pixels.error());
     }
@@ -782,17 +801,21 @@ ara::RaycastHit Application::raycast(const Vec3 &origin, const Vec3 &direction,
 }
 
 VkExtent2D Application::gbufferExtent() const {
-    if (!m_gDepth) {
+    const SlotImages &images = m_slotImages[0];
+    if (!images.gDepth) {
         return {0, 0};
     }
-    return m_gDepth->extent();
+    return images.gDepth->extent();
 }
 
 Result<GBufferSample> Application::sampleGbuffer(u32 x, u32 y) {
-    if (!m_gDepth || !m_gDistance || !m_gNormal || !m_gMaterial) {
+    // Read the G-buffer of the frame that ended last: its writer slot is the
+    // only one whose images are final (the other may be in flight).
+    const SlotImages &images = m_slotImages[m_vulkan->lastSubmittedFrame() % kFrameSlots];
+    if (!images.gDepth || !images.gDistance || !images.gNormal || !images.gMaterial) {
         return std::unexpected(ErrorCode::InvalidArgument);
     }
-    const VkExtent2D extent = m_gDepth->extent();
+    const VkExtent2D extent = images.gDepth->extent();
     if (x >= extent.width || y >= extent.height) {
         return std::unexpected(ErrorCode::InvalidArgument);
     }
@@ -814,19 +837,19 @@ Result<GBufferSample> Application::sampleGbuffer(u32 x, u32 y) {
 
     const std::size_t texel = static_cast<std::size_t>(y) * extent.width + x;
 
-    auto depthBytes = m_readback->read(m_gDepth->image(), extent, sizeof(f32));
+    auto depthBytes = m_readback->read(images.gDepth->image(), extent, sizeof(f32));
     if (!depthBytes) {
         return std::unexpected(depthBytes.error());
     }
-    auto distanceBytes = m_readback->read(m_gDistance->image(), extent, sizeof(f32));
+    auto distanceBytes = m_readback->read(images.gDistance->image(), extent, sizeof(f32));
     if (!distanceBytes) {
         return std::unexpected(distanceBytes.error());
     }
-    auto normalBytes = m_readback->read(m_gNormal->image(), extent, sizeof(u32));
+    auto normalBytes = m_readback->read(images.gNormal->image(), extent, sizeof(u32));
     if (!normalBytes) {
         return std::unexpected(normalBytes.error());
     }
-    auto materialBytes = m_readback->read(m_gMaterial->image(), extent, sizeof(u16));
+    auto materialBytes = m_readback->read(images.gMaterial->image(), extent, sizeof(u16));
     if (!materialBytes) {
         return std::unexpected(materialBytes.error());
     }
@@ -865,17 +888,19 @@ Result<GBufferSample> Application::sampleGbuffer(u32 x, u32 y) {
 }
 
 ComputeBindings Application::computeBindings(u32 slot) const {
+    // The descriptor set of a slot points at that slot's images only.
+    const SlotImages &images = m_slotImages[slot];
     ComputeBindings bindings;
-    bindings.outputImage = m_outputImage->imageView();
+    bindings.outputImage = images.output->imageView();
     bindings.frameConstants = m_frameConstants[slot]->buffer();
     bindings.topGrid = m_worldTopGrid->buffer();
     bindings.pool = m_worldPool->buffer();
     bindings.occupancy = m_worldOccupancy->buffer();
     bindings.headers = m_worldHeaders->buffer();
-    bindings.gDepth = m_gDepth->imageView();
-    bindings.gDistance = m_gDistance->imageView();
-    bindings.gNormal = m_gNormal->imageView();
-    bindings.gMaterial = m_gMaterial->imageView();
+    bindings.gDepth = images.gDepth->imageView();
+    bindings.gDistance = images.gDistance->imageView();
+    bindings.gNormal = images.gNormal->imageView();
+    bindings.gMaterial = images.gMaterial->imageView();
     return bindings;
 }
 
@@ -885,7 +910,7 @@ void Application::writeFrameConstants(u32 slot, const float clearColor[4]) {
         return;
     }
 
-    const VkExtent2D extent = m_outputImage->extent();
+    const VkExtent2D extent = m_slotImages[slot].output->extent();
     const f32 aspect =
         extent.height > 0 ? static_cast<f32>(extent.width) / static_cast<f32>(extent.height) : 1.0f;
 
@@ -910,10 +935,11 @@ f64 Application::wallTimeSeconds() const {
 }
 
 VkExtent2D Application::outputExtent() const {
-    if (!m_outputImage) {
+    // Every slot shares the extent; slot 0 is the reference.
+    if (!m_slotImages[0].output) {
         return {0, 0};
     }
-    return m_outputImage->extent();
+    return m_slotImages[0].output->extent();
 }
 
 // ── Image layout transition helper ────────────────────────────────────
