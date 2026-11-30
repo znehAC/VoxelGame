@@ -29,8 +29,12 @@ class VulkanContext {
     VulkanContext(const VulkanContext &) = delete;
     VulkanContext &operator=(const VulkanContext &) = delete;
 
-    Result<void> init(const Window &window, bool enableValidation = true);
+    // `window` may be nullptr: that is the headless mode — no surface, no
+    // swapchain, no VK_KHR_swapchain, and GLFW is never touched.
+    Result<void> init(const Window *window, bool enableValidation = true);
     void shutdown();
+
+    bool headless() const { return m_surface == VK_NULL_HANDLE; }
 
     // ── Accessors ──────────────────────────────────────────────────
     VkInstance instance() const { return m_instance; }
@@ -53,6 +57,21 @@ class VulkanContext {
     Result<void> beginFrame(u32 &imageIndex);
     void endFrame(u32 imageIndex); // submit + present
 
+    // ── Offscreen (headless) frame cycle ────────────────────────────
+    // No acquire, no present, no per-image semaphores: the frame-in-flight fence
+    // alone orders the submit. The command buffer comes back recording.
+    Result<void> beginOffscreenFrame();
+    Result<void> endOffscreenFrame(); // submit + signal the frame fence
+
+    // Blocks until the work submitted by the last endFrame()/endOffscreenFrame()
+    // finished. Used before reading a frame back; never inside a frame loop.
+    Result<void> waitForFrameCompletion();
+
+    // Records `record` into a transient command buffer and submits it alone,
+    // waiting on a fence. The single queue-submit helper for one-off work
+    // (capture/readback); frame traffic keeps its own fences and semaphores.
+    Result<void> submitOneShot(const std::function<void(VkCommandBuffer)> &record);
+
     VkCommandBuffer currentCommandBuffer() const;
 
     // ── Swapchain ───────────────────────────────────────────────────
@@ -71,7 +90,7 @@ class VulkanContext {
 
   private:
     // ── Init sub-steps ──────────────────────────────────────────────
-    Result<void> createInstance(bool enableValidation);
+    Result<void> createInstance(bool enableValidation, bool hasWindow);
     Result<void> pickPhysicalDevice();
     Result<void> createDevice(const DeviceFeatures &features);
     Result<void> createVmaAllocator();
@@ -116,6 +135,9 @@ class VulkanContext {
 
     // ── Frame sync (ring buffer) ────────────────────────────────────
     u32 m_frameIndex = 0;
+    // Frame slot of the most recent submit, so waitForFrameCompletion() knows
+    // which fence to wait on (m_frameIndex has already advanced by then).
+    u32 m_lastSubmittedFrame = 0;
     struct FrameData {
         VkCommandPool commandPool = VK_NULL_HANDLE;
         VkCommandBuffer commandBuffer = VK_NULL_HANDLE;

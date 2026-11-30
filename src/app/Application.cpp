@@ -2,8 +2,10 @@
 
 #include "app/Application.h"
 #include "core/Log.h"
+#include "core/Png.h"
 #include "core/Signals.h"
 #include "gpu/DescriptorManager.h"
+#include "gpu/ImageReadback.h"
 #include "gpu/Texture.h"
 #include "gpu/VulkanContext.h"
 #include "platform/Timer.h"
@@ -21,13 +23,18 @@ Application::Application() = default;
 
 Application::~Application() { shutdown(); }
 
-Result<void> Application::init() {
-    LOG_INFO("=== Ara Engine Phase 1: Clear Screen ===");
+Result<void> Application::init(const ApplicationConfig &config) {
+    m_config = config;
 
-    auto r = initWindow();
-    if (!r)
-        return r;
-    r = initVulkan();
+    LOG_INFO("=== Ara Engine Phase 1: Clear Screen (%s) ===",
+             m_config.headless ? "headless" : "windowed");
+
+    if (!m_config.headless) {
+        auto r = initWindow();
+        if (!r)
+            return r;
+    }
+    auto r = initVulkan();
     if (!r)
         return r;
     r = initSlang();
@@ -40,8 +47,10 @@ Result<void> Application::init() {
     if (!r)
         return r;
 
-    // Baseline for the resize check: the first frame must not look like a resize.
-    m_window->framebufferSize(m_lastFramebufferWidth, m_lastFramebufferHeight);
+    if (!m_config.headless) {
+        // Baseline for the resize check: the first frame must not look like a resize.
+        m_window->framebufferSize(m_lastFramebufferWidth, m_lastFramebufferHeight);
+    }
 
     LOG_INFO("Application initialized successfully");
     return {};
@@ -69,6 +78,7 @@ void Application::shutdown() {
     m_descLayout = VK_NULL_HANDLE;
     m_descriptorSet = VK_NULL_HANDLE;
     m_outputImage.reset();
+    m_readback.reset();
     m_registry.reset();
     m_slang.reset();
     m_descriptors.reset();
@@ -83,12 +93,14 @@ void Application::shutdown() {
 Result<void> Application::initWindow() {
     m_window = std::make_unique<Window>();
     Window::setErrorCallback();
-    return m_window->init(1920, 1080, "Turi - Ara Engine");
+    return m_window->init(m_config.width, m_config.height, "Turi - Ara Engine");
 }
 
 Result<void> Application::initVulkan() {
     m_vulkan = std::make_unique<VulkanContext>();
-    return m_vulkan->init(*m_window, /*enableValidation=*/true);
+    // A headless run passes no window: no surface, no swapchain, no GLFW.
+    const Window *window = m_config.headless ? nullptr : m_window.get();
+    return m_vulkan->init(window, m_config.enableValidation);
 }
 
 Result<void> Application::initSlang() {
@@ -98,9 +110,19 @@ Result<void> Application::initSlang() {
 
 Result<void> Application::initOutputImage() {
     m_outputImage = std::make_unique<Texture>();
-    auto extent = m_vulkan->swapchainExtent();
+
+    // Windowed: follow the swapchain (it may have been clamped to the surface).
+    // Headless: the requested frame size, since there is no swapchain at all.
+    u32 width = m_config.width;
+    u32 height = m_config.height;
+    if (!m_config.headless) {
+        const VkExtent2D extent = m_vulkan->swapchainExtent();
+        width = extent.width;
+        height = extent.height;
+    }
+
     return m_outputImage->create(
-        m_vulkan->vmaAllocator(), extent.width, extent.height, VK_FORMAT_R16G16B16A16_SFLOAT,
+        m_vulkan->vmaAllocator(), width, height, VK_FORMAT_R16G16B16A16_SFLOAT,
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, "Output Storage Image");
 }
 
@@ -153,9 +175,20 @@ Result<void> Application::initPipeline() {
 // ── Main loop ─────────────────────────────────────────────────────────
 
 Result<void> Application::run() {
+    if (m_config.headless) {
+        return runHeadless();
+    }
+    return runWindowed();
+}
+
+Result<void> Application::runWindowed() {
     Timer timer;
 
     while (!m_window->shouldClose() && ara::g_quitRequested == 0) {
+        if (m_config.frames != 0 && m_frameCount >= m_config.frames) {
+            break;
+        }
+
         timer.start();
         m_window->pollEvents();
 
@@ -213,6 +246,73 @@ Result<void> Application::run() {
 
         timer.stop();
         ++m_frameCount;
+
+        if (!m_config.capturePath.empty() && m_config.captureFrameSet &&
+            m_frameCount - 1 == m_config.captureFrame) {
+            auto captureResult = captureOutputImage();
+            if (!captureResult) {
+                return captureResult;
+            }
+        }
+    }
+
+    LOG_INFO("Ran %u frames in %.2fs (avg %.2f ms/frame)", m_frameCount, m_time,
+             m_time * 1000.0 / static_cast<f64>(std::max(m_frameCount, 1u)));
+
+    // --capture without --capture-frame: the frame the loop stopped on.
+    if (!m_config.capturePath.empty() && !m_captureDone) {
+        if (m_frameCount == 0) {
+            LOG_WARN("Nothing to capture: the run produced no frame");
+        } else {
+            auto captureResult = captureOutputImage();
+            if (!captureResult) {
+                return captureResult;
+            }
+        }
+    }
+    return {};
+}
+
+Result<void> Application::runHeadless() {
+    if (m_config.frames == 0) {
+        LOG_ERROR("A headless run needs a frame budget");
+        return std::unexpected(ErrorCode::InvalidArgument);
+    }
+
+    // Fixed timestep: a headless run must be reproducible, otherwise the capture
+    // of frame N would differ between runs (the clear colour animates with time).
+    constexpr f64 kHeadlessDelta = 1.0 / 60.0;
+    const u64 captureAt = m_config.captureFrameSet ? m_config.captureFrame : (m_config.frames - 1);
+
+    LOG_INFO("Headless run: %llu frames at %ux%u", static_cast<unsigned long long>(m_config.frames),
+             m_config.width, m_config.height);
+
+    while (ara::g_quitRequested == 0) {
+        if (m_frameCount >= m_config.frames) {
+            break;
+        }
+
+        updateFrame(kHeadlessDelta);
+
+        auto begun = m_vulkan->beginOffscreenFrame();
+        if (!begun) {
+            return begun;
+        }
+        recordCompute(m_vulkan->currentCommandBuffer());
+        auto ended = m_vulkan->endOffscreenFrame();
+        if (!ended) {
+            return ended;
+        }
+
+        const u64 frameIndex = m_frameCount;
+        ++m_frameCount;
+
+        if (!m_config.capturePath.empty() && frameIndex == captureAt) {
+            auto captureResult = captureOutputImage();
+            if (!captureResult) {
+                return captureResult;
+            }
+        }
     }
 
     LOG_INFO("Ran %u frames in %.2fs (avg %.2f ms/frame)", m_frameCount, m_time,
@@ -239,9 +339,10 @@ void Application::updateFrame(f64 dt) { m_time += dt; }
 
 // ── Frame recording ───────────────────────────────────────────────────
 
-void Application::recordFrame(VkCommandBuffer cmd, u32 swapchainImageIndex) {
-    auto extent = m_vulkan->swapchainExtent();
-    VkImage scImage = m_vulkan->swapchainImage(swapchainImageIndex);
+void Application::recordCompute(VkCommandBuffer cmd) {
+    // Dispatch by the OUTPUT image: in a headless run there is no swapchain to
+    // take a size from, and a windowed run keeps the two extents in sync.
+    const VkExtent2D extent = m_outputImage->extent();
 
     // ── 1. Transition output: UNDEFINED → GENERAL (for compute write) ─
     transitionLayout(cmd, m_outputImage->image(), VK_IMAGE_LAYOUT_UNDEFINED,
@@ -267,7 +368,7 @@ void Application::recordFrame(VkCommandBuffer cmd, u32 swapchainImageIndex) {
     u32 groupsY = (extent.height + 15) / 16;
     vkCmdDispatch(cmd, groupsX, groupsY, 1);
 
-    // ── 3. Barrier: ensure compute writes are visible to blit ───────
+    // ── 3. Barrier: ensure compute writes are visible to a transfer ──
     VkImageMemoryBarrier barrierOut{};
     barrierOut.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     barrierOut.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -279,6 +380,17 @@ void Application::recordFrame(VkCommandBuffer cmd, u32 swapchainImageIndex) {
 
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 0, nullptr, 0, nullptr, 1, &barrierOut);
+}
+
+void Application::recordFrame(VkCommandBuffer cmd, u32 swapchainImageIndex) {
+    // Compute into the output image, then blit that into the swapchain image.
+    // After this call the output image sits in TRANSFER_SRC_OPTIMAL, which is
+    // exactly the layout the capture path reads it from.
+    recordCompute(cmd);
+
+    const VkExtent2D srcExtent = m_outputImage->extent();
+    const VkExtent2D dstExtent = m_vulkan->swapchainExtent();
+    VkImage scImage = m_vulkan->swapchainImage(swapchainImageIndex);
 
     // ── 4. Transition swapchain: UNDEFINED → TRANSFER_DST ───────────
     transitionLayout(cmd, scImage, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -287,10 +399,10 @@ void Application::recordFrame(VkCommandBuffer cmd, u32 swapchainImageIndex) {
     VkImageBlit blit{};
     blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.srcOffsets[0] = {0, 0, 0};
-    blit.srcOffsets[1] = {static_cast<i32>(extent.width), static_cast<i32>(extent.height), 1};
+    blit.srcOffsets[1] = {static_cast<i32>(srcExtent.width), static_cast<i32>(srcExtent.height), 1};
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.dstOffsets[0] = {0, 0, 0};
-    blit.dstOffsets[1] = {static_cast<i32>(extent.width), static_cast<i32>(extent.height), 1};
+    blit.dstOffsets[1] = {static_cast<i32>(dstExtent.width), static_cast<i32>(dstExtent.height), 1};
 
     vkCmdBlitImage(cmd, m_outputImage->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scImage,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
@@ -298,6 +410,46 @@ void Application::recordFrame(VkCommandBuffer cmd, u32 swapchainImageIndex) {
     // ── 6. Transition swapchain: TRANSFER_DST → PRESENT_SRC ─────────
     transitionLayout(cmd, scImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+}
+
+// ── Frame capture ─────────────────────────────────────────────────────
+
+Result<void> Application::captureOutputImage() {
+    if (m_config.capturePath.empty() || m_captureDone) {
+        return {};
+    }
+
+    // The image was written by the frame that just ended: wait for its fence
+    // (no vkDeviceWaitIdle anywhere on this path).
+    auto waited = m_vulkan->waitForFrameCompletion();
+    if (!waited) {
+        return waited;
+    }
+
+    if (!m_readback) {
+        m_readback = std::make_unique<ImageReadback>();
+        auto readbackInit = m_readback->init(*m_vulkan);
+        if (!readbackInit) {
+            return readbackInit;
+        }
+    }
+
+    const VkExtent2D extent = m_outputImage->extent();
+    constexpr u32 kBytesPerPixel = 8; // R16G16B16A16_SFLOAT
+
+    auto pixels = m_readback->read(m_outputImage->image(), extent, kBytesPerPixel);
+    if (!pixels) {
+        return std::unexpected(pixels.error());
+    }
+
+    auto written = ara::writePngFromRGBA16F(m_config.capturePath.c_str(), pixels->data(),
+                                            extent.width, extent.height);
+    if (!written) {
+        return written;
+    }
+
+    m_captureDone = true;
+    return {};
 }
 
 // ── Image layout transition helper ────────────────────────────────────

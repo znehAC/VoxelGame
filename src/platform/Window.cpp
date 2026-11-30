@@ -41,6 +41,8 @@ void Window::shutdown() {
     glfwTerminate();
 }
 
+Window::~Window() { shutdown(); }
+
 void Window::pollEvents() { glfwPollEvents(); }
 
 bool Window::shouldClose() const { return glfwWindowShouldClose(m_window) != 0; }
@@ -65,5 +67,10 @@ Result<VkSurfaceKHR> Window::createSurface(VkInstance instance) const {
 std::vector<const char *> Window::requiredVulkanExtensions() {
     u32 count = 0;
     const char **extensions = glfwGetRequiredInstanceExtensions(&count);
+    if (extensions == nullptr || count == 0) {
+        // GLFW is not initialised (or has no Vulkan support): a surface cannot
+        // be created anyway, so there is nothing to ask the loader for.
+        return {};
+    }
     return {extensions, extensions + count};
 }

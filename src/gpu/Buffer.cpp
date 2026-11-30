@@ -27,7 +27,8 @@ Buffer &Buffer::operator=(Buffer &&other) noexcept {
 }
 
 Result<void> Buffer::create(VmaAllocator allocator, VkDeviceSize size, VkBufferUsageFlags usage,
-                            VmaMemoryUsage memUsage, const char *name) {
+                            VmaMemoryUsage memUsage, VmaAllocationCreateFlags allocFlags,
+                            const char *name) {
     m_allocator = allocator;
     m_size = size;
 
@@ -39,6 +40,7 @@ Result<void> Buffer::create(VmaAllocator allocator, VkDeviceSize size, VkBufferU
 
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.usage = memUsage;
+    allocInfo.flags = allocFlags;
 
     VkResult result =
         vmaCreateBuffer(allocator, &bufferInfo, &allocInfo, &m_buffer, &m_allocation, nullptr);
@@ -96,4 +98,8 @@ void Buffer::unmap() {
 
 void Buffer::flush(VkDeviceSize offset, VkDeviceSize size) {
     vmaFlushAllocation(m_allocator, m_allocation, offset, size);
+}
+
+void Buffer::invalidate(VkDeviceSize offset, VkDeviceSize size) {
+    vmaInvalidateAllocation(m_allocator, m_allocation, offset, size);
 }

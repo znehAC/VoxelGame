@@ -12,6 +12,9 @@ namespace {
 
 // Optional file sink, opened from ARA_LOG_FILE or through logSetFile().
 std::FILE *g_logFile = nullptr;
+// Someone already chose the sink explicitly (logSetFile, e.g. --log-file):
+// ARA_LOG_FILE must not steal it back on the first log line.
+bool g_sinkChosen = false;
 
 const char *levelTag(LogLevel level) {
     switch (level) {
@@ -46,8 +49,11 @@ void formatTimestamp(char *buffer, std::size_t size) {
 // Opens the sink from the environment once, before the first line is written.
 void openFileSinkFromEnv() {
     static const bool done = [] {
-        if (const char *path = std::getenv("ARA_LOG_FILE"); path != nullptr && path[0] != '\0') {
-            logSetFile(path);
+        if (!g_sinkChosen) {
+            if (const char *path = std::getenv("ARA_LOG_FILE");
+                path != nullptr && path[0] != '\0') {
+                logSetFile(path);
+            }
         }
         return true;
     }();
@@ -57,6 +63,8 @@ void openFileSinkFromEnv() {
 } // namespace
 
 void logSetFile(const char *path) {
+    g_sinkChosen = true;
+
     if (g_logFile != nullptr) {
         std::fclose(g_logFile);
         g_logFile = nullptr;

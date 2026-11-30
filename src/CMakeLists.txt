@@ -5,6 +5,7 @@ add_library(ara-core STATIC
     core/Log.cpp
     core/Error.cpp
     core/Signals.cpp
+    core/Png.cpp
 )
 target_include_directories(ara-core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -44,6 +45,7 @@ add_library(ara-gpu STATIC
     gpu/CommandContext.cpp
     gpu/Buffer.cpp
     gpu/Texture.cpp
+    gpu/ImageReadback.cpp
 )
 target_include_directories(ara-gpu PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -90,6 +92,7 @@ target_link_libraries(ara-slang PRIVATE
 # ── App library (application loop, rendering glue) ─────────────────────
 add_library(ara-app STATIC
     app/Application.cpp
+    app/Cli.cpp
 )
 target_include_directories(ara-app PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
