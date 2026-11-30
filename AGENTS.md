@@ -6,9 +6,12 @@ Practical notes for humans and coding agents. Keep it short and true.
 
 `ara-engine` is a from-scratch Vulkan voxel-engine experiment (project name
 `voxel-engine` in the repo folder). C++23, Vulkan 1.3, Slang shaders.
-Current state is **Phase 1**: open a window, create a swapchain, run a compute
-shader that fills a storage image with an animated colour, blit it to the
-swapchain. That is all it does.
+Current state is **card #43**: a deterministic terrain is generated on the CPU
+into the sparse brick map (`ara-world`), uploaded to four storage buffers, and a
+compute shader ray-marches the brick top grid at brick resolution into a storage
+image that is blitted to the swapchain. Camera, `--seed`/`--world-radius` and a
+versioned golden capture exist; per-voxel DDA, LOD, physics and gameplay do not
+(#44).
 
 ## Requirements
 
@@ -67,6 +70,8 @@ A frame without a window, written to a PNG (no display needed at all):
 | `--width W --height H` | frame size. Windowed default 1920x1080, headless default 640x480 |
 | `--capture PATH.png` | write one frame as a PNG |
 | `--capture-frame N` | which frame to capture, 0-based (default: the last one of the run) |
+| `--seed N` | terrain seed, u32 (default 1). Same seed, same world |
+| `--world-radius N` | world radius in bricks of 8 voxels = 0.4 m (default 64) |
 | `--no-validation` | do not enable the validation layer |
 | `--log-file PATH` | mirror the log to a file; overrides `ARA_LOG_FILE` |
 
@@ -74,8 +79,9 @@ Exit codes: `0` success (also a run stopped by `SIGTERM`/`SIGINT`, and `--help`)
 `1` init/runtime failure (Vulkan, device, pipeline, readback, PNG), `2` usage
 error (unknown flag, missing value, `--width 0`, `--headless` without `--frames`).
 
-- A headless run advances a **fixed 1/60 s timestep**, so the clear colour — and
-  therefore the captured PNG — is reproducible for a given frame count. It does
+- A headless run advances a **fixed 1/60 s timestep**. The terrain probe does not
+  depend on time (fixed sky, no animated clear colour in the probe), so the
+  captured PNG is reproducible for the default camera/world. It does
   not touch GLFW at all: no `glfwInit`, no instance extensions from GLFW, no
   `VK_KHR_swapchain` in the device extensions.
 - A windowed run uses real deltas and FIFO present. `--capture` without
@@ -115,9 +121,15 @@ method → `-32601`, bad params or unknown tool → `-32602`; the server answers
 keeps running. A tool result is
 `{content:[{type:"text",text:"<compact JSON>"}],isError:bool}`.
 
+A JSON-RPC line is capped at 1 MiB: an oversized one gets a single `-32700` and
+is dropped up to its newline without buffering, and the server keeps serving.
+`SIGPIPE` is ignored; a write to a closed stdout is logged as
+`stdout pipe closed (EPIPE)` and exits 1 — never 141.
+
 | Tool | Arguments | Result text |
 |---|---|---|
-| `state.get` | — | `frame`, `sim_time_s`, `wall_time_s`, `fps` (frames / wall time since init), `mode`, `headless`, `validation`, `extent`, `capture_done` |
+| `state.get` | — | `frame`, `sim_time_s`, `wall_time_s`, `fps` (frames / wall time since init), `mode`, `headless`, `validation`, `extent`, `capture_done`, `camera{pos,yaw,pitch}`, `world{bricks_allocated,capacity,seed,radius_bricks}` |
+| `camera.set` | `pos` `[x,y,z]` metres, `yaw`, `pitch` degrees | the camera as stored; `pitch` is clamped to ±89 |
 | `run.frames` | `n` (1..1000000), `timeout_ms` (default 10000) | `frame`, `advanced`, `timed_out`; the deadline and the quit flag are checked between frames |
 | `capture` | `path` | `path`, `width`, `height`, `bytes`; same readback + PNG rule as `--capture`, size from the output image |
 | `quit` | — | `{ok:true}`, then a clean shutdown |
@@ -142,12 +154,18 @@ Slang session's first search path is `ARA_ASSET_SHADER_DIR`
 To add a shader: call `add_slang_shader(<name> "assets/shaders/<file>.slang" <entry>)`
 in `src/CMakeLists.txt` and load `<name>.spv` from `ARA_SHADER_DIR`.
 
+Two shaders exist: `terrain_probe.slang` (compute 16x16, what the app binds —
+ray-marches the brick top grid with the camera from the `FrameConstants` UBO and
+flat-shades each brick) and `clear_image.slang` (the phase-1 clear; still built,
+no longer bound).
+
 ## Layout
 
 ```
 src/main.cpp            entry point: parse args, install signal handlers, init/run/shutdown
 src/app/                Application: init sequence, frame loops (windowed/headless),
-                        one offscreen frame step, compute pass; Cli: argument parser;
+                        one offscreen frame step, compute pass; Camera (position +
+                        yaw/pitch, view/proj); Cli: argument parser;
                         Mcp: JSON-RPC stdio server; Json: strict parser/writer
 src/core/               Base.h (types/aliases), Log, Error, Signals (quit flag),
                         Types (glm aliases), Png: 8-bit RGB PNG writer for the capture
@@ -158,22 +176,53 @@ src/gpu/                VulkanContext (instance/device/swapchain),
                         DeviceFeatures; VMA is used through VulkanContext
 src/slang/              SlangCompiler (runtime compilation, unused for now),
                         ShaderRegistry
+src/world/              ara-world: Voxel (packed u16, 5 cm), Morton, BrickMap
+                        (8^3 bricks, 128^3 wrapping top grid, deferred reveal),
+                        Terrain (deterministic heightmap generator + hash).
+                        No Vulkan/Slang/GLFW, linkable by tests alone
+tests/                  world tests (one ctest case each) + tests/golden/
 cmake/                  CompilerSettings, FetchDependencies, ShaderBuild
 ```
 
-Libraries: `ara-core` → `ara-platform` → `ara-gpu` → `ara-slang` → `ara-app` →
-executable `ara`. Link order matters; keep the dependency direction one-way.
+Libraries: `ara-core` → `ara-world` → `ara-app` → executable `ara`, plus
+`ara-core` → `ara-platform` → `ara-gpu` → `ara-slang` → `ara-app`. `ara-world`
+links only `ara-core`, so the world and its tests never pull in Vulkan, Slang or
+GLFW. Link order matters; keep the dependency direction one-way.
+
+## Tests
+
+`ctest --preset debug` (or `release`) runs 19 named cases (`ara-world.<case>`)
+against the `ara-world-tests` binary — no GPU, no window. Each case is registered
+in `tests/CMakeLists.txt`; running the binary with no argument runs all of them,
+with a name runs just that one (unknown name → exit 2, failure → exit 1).
+
+To add a case: a function in `tests/world_tests.cpp`, an entry in its `kTests`
+table, and the same name in `ara_world_cases` in `tests/CMakeLists.txt` —
+without the third it runs in the binary but ctest never lists it.
+
+`tests/golden/` holds the #43 reference capture (`terrain_probe_320x240.png`,
+default camera and world) and its SHA-256, with the command that regenerates it
+in `tests/golden/README.md`. The probe is GPU arithmetic, so the hash is exact
+only for the same GPU/driver/preset; a CI check should compare with tolerance.
 
 ## State of the code — be honest about it
 
-- No camera, no world/voxel data, no physics, no UI, no file formats.
+- No physics, no UI, no file formats, no LOD, no gameplay. The world is a
+  deterministic terrain in `BrickMap`; the renderer ray-marches the brick top
+  grid at brick resolution, so what you see is one flat-shaded cube per brick,
+  not voxels. Per-voxel DDA + G-buffer is #44.
 - `InputManager` exists but is never instantiated; only GLFW close events are used.
+  The camera is moved only through `Application::setCamera` (`camera.set` over
+  MCP); there is no mouse/keyboard camera yet.
 - `SlangCompiler::compileFile` compiles shaders at runtime and is **dead code**
   right now; the build-time `slangc` step is what feeds the app.
-- No tests, no CI. The CLI, the headless run, the PNG capture and the MCP
-  control surface (`--mcp`: `state.get`, `run.frames`, `capture`, `quit`) exist;
-  `camera.set`, `world.edit`, `bench.report`, `log.tail`, log level filtering
-  and a separate `ara-mcp` binary do not.
+- `clear_image.slang` is still compiled but nothing binds it any more; the app
+  loads `terrain_probe.spv`.
+- There are tests (`ctest --preset debug|release`, 19 cases) and a versioned
+  golden, but **no CI** yet. The CLI, the headless run, the PNG capture and the
+  MCP control surface (`--mcp`: `state.get`, `camera.set`, `run.frames`,
+  `capture`, `quit`) exist; `world.edit`, `bench.report`, `log.tail`, JSON logs,
+  log level filtering and a separate `ara-mcp` binary do not.
 - `Window` owns GLFW: `glfwInit` happens in `Window::init`, `glfwTerminate` in its
   destructor, and GLFW is never touched by a headless run.
 - Validation layers are enabled by default and a normal run is silent (no
