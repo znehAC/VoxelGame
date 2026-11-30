@@ -315,8 +315,23 @@ Result<void> Application::runHeadless() {
         }
     }
 
-    LOG_INFO("Ran %u frames in %.2fs (avg %.2f ms/frame)", m_frameCount, m_time,
+    LOG_INFO("Ran %u frames in %.2fs of simulated time (avg %.2f ms/frame)", m_frameCount, m_time,
              m_time * 1000.0 / static_cast<f64>(std::max(m_frameCount, 1u)));
+
+    // A quit signal can end the run before the frame that was asked for; the
+    // capture then takes the frame the loop stopped on, as the windowed loop does.
+    if (!m_config.capturePath.empty() && !m_captureDone) {
+        if (m_frameCount == 0) {
+            LOG_WARN("Nothing to capture: the run produced no frame");
+        } else {
+            LOG_WARN("Run ended before frame %llu; capturing the last frame rendered",
+                     static_cast<unsigned long long>(captureAt));
+            auto captureResult = captureOutputImage();
+            if (!captureResult) {
+                return captureResult;
+            }
+        }
+    }
     return {};
 }
 
